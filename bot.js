@@ -509,7 +509,19 @@
           if (!this.noDirect) { try { return await tc.send({ buy: 1, price: amt, parameters: base }); } catch (e) { if (isRateLimit(e) || !e.code || e.code === 'InsufficientBalance') throw e; this.log(l.label + ': direct buy refused (' + e.message + ') - using proposal.', 'warn'); } }
           return this.viaProposal(tc, base, amt, 'dual', cfg);
         };
-        const res = await Promise.allSettled(legs.map(buyOne)), bought = [];
+        let res;
+        if (!this.noDirect && typeof tc.sendGroup === 'function') {
+          // Both buy orders leave in the same instant. A leg the broker refuses falls back to the proposal route on its own.
+          const mk = l => { const amt = amtOf(l); return { amt, base: { amount: amt, basis: 'stake', contract_type: l.hl && tc.modern ? l.hl : l.type, currency: tc.account.currency, [sym]: this.activeSym(), duration: cfg.duration, duration_unit: cfg.durationUnit, barrier: l.barrier } }; };
+          const rq = legs.map(mk), direct = await tc.sendGroup(rq.map(r => ({ buy: 1, price: r.amt, parameters: r.base })));
+          res = await Promise.all(direct.map(async (d, i) => {
+            if (d.status === 'fulfilled') return d;
+            const e = d.reason; if (isRateLimit(e) || !e.code || e.code === 'InsufficientBalance') return d;
+            this.log(legs[i].label + ': direct buy refused (' + e.message + ') - using proposal.', 'warn');
+            try { return { status: 'fulfilled', value: await this.viaProposal(tc, rq[i].base, rq[i].amt, 'dual', cfg) }; } catch (err) { return { status: 'rejected', reason: err }; }
+          }));
+        } else res = await Promise.allSettled(legs.map(buyOne));
+        const bought = [];
         res.forEach((r, i) => { if (r.status === 'fulfilled' && r.value && r.value.buy) bought.push({ l: legs[i], b: r.value.buy }); else this.log(legs[i].label + ' was NOT placed: ' + (r.status === 'rejected' ? r.reason.message : 'cancelled') + '.', 'err'); });
         if (!bought.length) throw new Error('neither trade of the pair was placed');
         if (bought.length < legs.length) this.log('Only ' + bought.length + ' of ' + legs.length + ' trades were placed - this pair is NOT complete and runs as a single trade.', 'warn');

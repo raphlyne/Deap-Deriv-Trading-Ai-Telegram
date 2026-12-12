@@ -133,6 +133,31 @@
       }
       return this._sendNow(obj, timeout);
     }
+    // Paired orders: ONE queue slot, then every request is written to the socket in the same instant (no 1.5 s spacing between the legs).
+    // Returns an array of Promise.allSettled-style results, in the same order as objs.
+    sendGroup(objs, timeout = 15000) {
+      const run = async () => {
+        const wait = Math.max(0, this.orderSpacingMs - (Date.now() - this.lastOrderAt));
+        if (wait) await new Promise(r => setTimeout(r, wait));
+        if (Date.now() < this.orderCooldownUntil) {
+          const left = Math.ceil((this.orderCooldownUntil - Date.now()) / 1000);
+          const reason = Object.assign(new Error('Deriv order rate-limit cooldown: retrying after ' + left + 's; no duplicate order was sent.'), { code: 'RateLimitCooldown' });
+          return objs.map(() => ({ status: 'rejected', reason }));
+        }
+        this.lastOrderAt = Date.now();
+        const out = await Promise.allSettled(objs.map(o => this._sendNow(o, timeout)));
+        const limited = out.find(r => r.status === 'rejected' && this.isRateLimitError(r.reason));
+        if (limited) {
+          this.rateLimitCount = Math.min(5, this.rateLimitCount + 1);
+          const delay = Math.min(60000, 10000 * Math.pow(2, this.rateLimitCount - 1));
+          this.orderCooldownUntil = Date.now() + delay; limited.reason.orderCooldownMs = delay;
+        } else if (out.every(r => r.status === 'fulfilled')) this.rateLimitCount = 0;
+        return out;
+      };
+      const task = this.orderQueue.then(run, run);
+      this.orderQueue = task.catch(() => {});
+      return task;
+    }
     _sendNow(obj, timeout = 15000) {
       return new Promise((res, rej) => {
         if (!this.ws || this.ws.readyState !== 1) return rej(new Error('Not connected'));
