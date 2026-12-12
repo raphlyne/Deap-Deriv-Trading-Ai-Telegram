@@ -1,6 +1,6 @@
-# Deap Ai Telegram Mini App — v2.6.15
+# Deap Ai Telegram Mini App — v2.6.16
 
-This folder is the static HTTPS website build of Deap Ai Deriv Bot v2.6.15, prepared for Telegram Mini Apps. It is built from the desktop project's `app/` files using its existing mobile build process, so it includes the current app scripts and styles rather than the older prebuilt mobile copy.
+This folder is the static HTTPS website build of Deap Ai Deriv Bot v2.6.16, prepared for Telegram Mini Apps. It is built from the desktop project's `app/` files using its existing mobile build process, so it includes the current app scripts and styles rather than the older prebuilt mobile copy.
 
 ## Publish it with GitHub Pages
 
@@ -36,3 +36,6 @@ You can also configure the Mini App through BotFather's Mini App settings / main
 ## Files
 
 `index.html`, `style.css`, `strategy.js`, `deriv.js`, `bot.js`, `ui.js`, `layout.js`, `logo.png`, `pwa.js`, `telegram-webapp.js`, `manifest.webmanifest`, `sw.js`, and `icons/` are the app files. Keep their relative folder structure unchanged.
+
+## What's new in v2.6.16
+- **Paired: 2 trades at once → Even + Odd (digits)**: opens an EVEN and an ODD contract together, each with its own recovery panel (Fixed, Paroli, Martingale, Fibonacci or Win-Ride, with its own stakes). Each leg advances only from its own win or loss.

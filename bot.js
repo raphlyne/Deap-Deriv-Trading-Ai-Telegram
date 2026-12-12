@@ -18,7 +18,17 @@
       this.c.handle('ohlc', m => this.onOhlc(m.ohlc)); this.c.handle('tick', m => this.onTick(m.tick)); this.sinceClose = 0; this.altFlip = false; this.ticks = []; this.lastTickUiAt = 0; this.fastUi = false; this.watching = false; this.watchQ = Promise.resolve(); this.pip = 2; this.live = null; this.mode = 'demo'; this.c.handle('proposal_open_contract', m => this.onContract(m.proposal_open_contract, m.subscription && m.subscription.id));
     }
     setPeerDirection(direction) { if (!['CALL', 'PUT'].includes(direction)) return; this.peerDirection = direction; if (this.running && !this.open && !this.busy && !tickDriven(this.cfg || {})) this.next(); }
-    freshStats() { return { trades: 0, wins: 0, losses: 0, pnl: 0, pnlDemo: 0, pnlLive: 0, pnlPaper: 0, demoRun: 0, demoLossRun: 0, liveRun: 0, lossRun: 0, lossRunAmt: 0, maxLossRun: 0, maxLossRunAmt: 0, winRun: 0, maxWinRun: 0, streak: 0, step: 0, rs: S.freshRide(), recoveryLive: { step: 0, rs: S.freshRide() }, recoveryDemo: { step: 0, rs: S.freshRide() }, cooldownUntil: 0, peak: 0 }; }
+    freshStats() { return { trades: 0, wins: 0, losses: 0, pnl: 0, pnlDemo: 0, pnlLive: 0, pnlPaper: 0, demoRun: 0, demoLossRun: 0, liveRun: 0, lossRun: 0, lossRunAmt: 0, maxLossRun: 0, maxLossRunAmt: 0, winRun: 0, maxWinRun: 0, streak: 0, step: 0, rs: S.freshRide(), recoveryLive: { step: 0, rs: S.freshRide() }, recoveryDemo: { step: 0, rs: S.freshRide() }, legRec: { all: this.freshLegRec(), live: this.freshLegRec(), demo: this.freshLegRec() }, cooldownUntil: 0, peak: 0 }; }
+    // Even + Odd pair: each leg (a = EVEN, b = ODD) has its own recovery state (step for Martingale/Fibonacci/Paroli, rs for Win-Ride).
+    freshLegRec() { return { a: { step: 0, rs: S.freshRide() }, b: { step: 0, rs: S.freshRide() } }; }
+    legRecKey(mode) { return this.cfg && this.cfg.accountSwitch === 'live-demo-cycle' ? (mode || this.mode) : 'all'; }
+    legStakes() {
+      const lr = this.cfg.legRecovery || {}, st = this.stats.legRec[this.legRecKey()], out = {};
+      ['a', 'b'].forEach(k => { const rc = lr[k] || this.cfg.recovery, s = st[k];
+        if (rc.method === 'winride') { const r = S.rideStake(rc, s.rs, null); out[k] = { stake: r.stake, kind: r.kind }; }
+        else out[k] = { stake: S.nextStake(rc, s.step), kind: s.step > 0 ? 'recovery' : 'base' }; });
+      return out;
+    }
     // Keep Live and Demo recovery progress independent during the Live → Demo cycle. Demo results must never erase or advance Live Martingale.
     recoveryState(mode) { if (this.cfg && this.cfg.accountSwitch === 'live-demo-cycle') return mode === 'live' ? this.stats.recoveryLive : this.stats.recoveryDemo; return this.stats; }
     syncRecoveryDisplay() { const r = this.recoveryState(this.mode); this.stats.step = r.step; this.stats.rs = r.rs; }
@@ -243,7 +253,7 @@
       // Normal accumulator entries are limited to one per market tick. An expiry-triggered
       // continuation is intentional and must not wait for another tick.
       if (cfg.tradeType === 'accu') { const seq = this.tickSeq || 0; if (this.usedAccuSeq === seq && !expiryReentry) return; this.usedAccuSeq = seq; }
-      if (cfg.tradeType === 'dual') { this.tradePair(this.stakeFor({ parts: {} })); return; }
+      if (cfg.tradeType === 'dual') { this.tradePair(cfg.dualMode === 'eo' ? this.legStakes() : this.stakeFor({ parts: {} })); return; }
       let plan = null, sig = { parts: {} };
       if (cfg.tradeType === 'evenodd' && cfg.side === 'ai') {
         const seq = this.tickSeq || 0;
@@ -481,6 +491,7 @@
     // Paired trades: the barriers come from your settings. TOUCH + NO TOUCH (signed offsets, + above the entry, - below) or NO TOUCH above + NO TOUCH below.
     pairLegs() {
       const c = this.cfg, fmt = v => (v < 0 ? '-' : '+') + String(Math.abs(v));
+      if (c.dualMode === 'eo') return [{ type: 'DIGITEVEN', label: 'EVEN', key: 'a' }, { type: 'DIGITODD', label: 'ODD', key: 'b' }];
       if (c.dualMode === 'hl') return [{ type: 'CALL', hl: 'HIGHER', label: 'HIGHER ' + fmt(+c.dualHigh), barrier: fmt(+c.dualHigh) }, { type: 'PUT', hl: 'LOWER', label: 'LOWER ' + fmt(+c.dualLow), barrier: fmt(+c.dualLow) }];
       if (c.dualMode === 'ou') { const o = Math.max(0, Math.min(8, Math.round(+c.dualOver))), u = Math.max(1, Math.min(9, Math.round(+c.dualUnder))); return [{ type: 'DIGITUNDER', label: 'UNDER ' + u, barrier: String(u) }, { type: 'DIGITOVER', label: 'OVER ' + o, barrier: String(o) }]; }
       if (c.dualMode === 'tt') return [{ type: 'ONETOUCH', label: 'TOUCH ' + fmt(Math.abs(+c.dualTouchUp)), barrier: fmt(Math.abs(+c.dualTouchUp)) }, { type: 'ONETOUCH', label: 'TOUCH ' + fmt(-Math.abs(+c.dualTouchDown)), barrier: fmt(-Math.abs(+c.dualTouchDown)) }];
@@ -489,23 +500,23 @@
     }
     // Both contracts are bought at the same moment (in parallel). stake = money on EACH leg.
     async tradePair(stake) {
-      const cfg = this.cfg; this.busy = true; const mode = this.mode, paper = mode === 'live' && cfg.accountSwitch === 'live-demo-cycle' && !this.realLiveOn(), tc = this.clientFor(mode, paper), t0 = Date.now();
+      const cfg = this.cfg; this.busy = true; const per = stake && typeof stake === 'object' ? stake : null, amtOf = l => per ? per[l.key].stake : stake; const mode = this.mode, paper = mode === 'live' && cfg.accountSwitch === 'live-demo-cycle' && !this.realLiveOn(), tc = this.clientFor(mode, paper), t0 = Date.now();
       if (tc.orderCooldownUntil > Date.now()) { this.busy = false; if (!this.rateLimitNoticeAt || Date.now() - this.rateLimitNoticeAt > 10000) { this.rateLimitNoticeAt = Date.now(); this.log('Deriv rate limit: pausing new paired orders for ' + Math.ceil((tc.orderCooldownUntil - Date.now()) / 1000) + 's.', 'warn'); } return; }
       try {
         const legs = this.pairLegs(), sym = tc.modern ? 'underlying_symbol' : 'symbol';
         const buyOne = async l => {
-          const base = { amount: stake, basis: 'stake', contract_type: l.hl && tc.modern ? l.hl : l.type, currency: tc.account.currency, [sym]: this.activeSym(), duration: cfg.duration, duration_unit: cfg.durationUnit, barrier: l.barrier };
-          if (!this.noDirect) { try { return await tc.send({ buy: 1, price: stake, parameters: base }); } catch (e) { if (isRateLimit(e) || !e.code || e.code === 'InsufficientBalance') throw e; this.log(l.label + ': direct buy refused (' + e.message + ') - using proposal.', 'warn'); } }
-          return this.viaProposal(tc, base, stake, 'dual', cfg);
+          const amt = amtOf(l), base = { amount: amt, basis: 'stake', contract_type: l.hl && tc.modern ? l.hl : l.type, currency: tc.account.currency, [sym]: this.activeSym(), duration: cfg.duration, duration_unit: cfg.durationUnit, barrier: l.barrier };
+          if (!this.noDirect) { try { return await tc.send({ buy: 1, price: amt, parameters: base }); } catch (e) { if (isRateLimit(e) || !e.code || e.code === 'InsufficientBalance') throw e; this.log(l.label + ': direct buy refused (' + e.message + ') - using proposal.', 'warn'); } }
+          return this.viaProposal(tc, base, amt, 'dual', cfg);
         };
         const res = await Promise.allSettled(legs.map(buyOne)), bought = [];
         res.forEach((r, i) => { if (r.status === 'fulfilled' && r.value && r.value.buy) bought.push({ l: legs[i], b: r.value.buy }); else this.log(legs[i].label + ' was NOT placed: ' + (r.status === 'rejected' ? r.reason.message : 'cancelled') + '.', 'err'); });
         if (!bought.length) throw new Error('neither trade of the pair was placed');
         if (bought.length < legs.length) this.log('Only ' + bought.length + ' of ' + legs.length + ' trades were placed - this pair is NOT complete and runs as a single trade.', 'warn');
-        const t1 = Date.now(), lg = bought.map(({ l, b }) => ({ id: b.contract_id, type: l.type, label: l.label, barrier: l.barrier, buyPrice: +b.buy_price, payout: +b.payout, entry: null, profit: null, done: false, subId: null }));
-        const total = lg.reduce((a, x) => a + x.buyPrice, 0), opened = { pair: true, id: lg[0].id, legs: lg, dir: 'DUAL', label: lg.map(x => x.label).join(' + '), up: true, stake: Math.round(total * 100) / 100, legStake: stake, buyPrice: total, payout: lg.reduce((a, x) => a + x.payout, 0), start: t1, buyAcceptedAt: t1, buyLatencyMs: t1 - t0, entry: null, ticks: 0, selling: false, mode, kind: this.lastKind || 'base', last: t1, lastPollAt: 0, subId: null, paper };
+        const t1 = Date.now(), lg = bought.map(({ l, b }) => ({ key: l.key, stake: amtOf(l), kind: per ? per[l.key].kind : undefined, id: b.contract_id, type: l.type, label: l.label, barrier: l.barrier, buyPrice: +b.buy_price, payout: +b.payout, entry: null, profit: null, done: false, subId: null }));
+        const total = lg.reduce((a, x) => a + x.buyPrice, 0), opened = { pair: true, id: lg[0].id, legs: lg, dir: 'DUAL', label: lg.map(x => x.label).join(' + '), up: true, stake: Math.round(total * 100) / 100, legStake: per ? per.a.stake : stake, perLeg: !!per, buyPrice: total, payout: lg.reduce((a, x) => a + x.payout, 0), start: t1, buyAcceptedAt: t1, buyLatencyMs: t1 - t0, entry: null, ticks: 0, selling: false, mode, kind: this.lastKind || 'base', last: t1, lastPollAt: 0, subId: null, paper };
         this.open = opened; this.subscribeContract(opened); this.busy = false;
-        this.log((mode === 'live' ? (paper ? 'PAPER LIVE ' : 'LIVE ') : '') + 'PAIR ' + opened.label + ' ' + stake.toFixed(2) + ' each' + (this.lastKind === 'recovery' ? ' [RECOVERY]' : this.lastKind === 'boost' ? ' [WIN-RIDE]' : '') + ' (' + opened.stake.toFixed(2) + ' ' + tc.account.currency + ' total) on ' + this.activeSym() + ' [order ' + (t1 - t0) + ' ms] (' + cfg.duration + cfg.durationUnit + ')', 'trade');
+        this.log((mode === 'live' ? (paper ? 'PAPER LIVE ' : 'LIVE ') : '') + 'PAIR ' + (per ? lg.map(x => x.label + ' ' + x.stake.toFixed(2) + (x.kind === 'recovery' ? ' [RECOVERY]' : x.kind === 'boost' ? ' [WIN-RIDE]' : '')).join(' / ') : opened.label + ' ' + stake.toFixed(2) + ' each' + (this.lastKind === 'recovery' ? ' [RECOVERY]' : this.lastKind === 'boost' ? ' [WIN-RIDE]' : '')) + ' (' + opened.stake.toFixed(2) + ' ' + tc.account.currency + ' total) on ' + this.activeSym() + ' [order ' + (t1 - t0) + ' ms] (' + cfg.duration + cfg.durationUnit + ')', 'trade');
         this.emitStats();
       } catch (e) { this.log('Trade not placed: ' + e.message, isRateLimit(e) || e.code === 'RateLimitCooldown' ? 'warn' : 'err'); if (!isRateLimit(e) && e.code !== 'RateLimitCooldown') this.sinceClose = 0; }
       finally { this.busy = false; }
@@ -594,7 +605,19 @@
       const rideStateBefore = this.recoveryState(m), hadRideLosses = !!(rideStateBefore && rideStateBefore.rs && rideStateBefore.rs.losses > 0); st[pk] = Math.round((st[pk] + profit) * 100) / 100;
       st.trades++; st.pnl = Math.round((st.pnl + profit) * 100) / 100; st.peak = Math.max(st.peak, st.pnl);
       if (won) { st.wins++; st.winRun++; if (st.winRun > st.maxWinRun) st.maxWinRun = st.winRun; st.streak = 0; st.lossRun = 0; st.lossRunAmt = 0; } else { st.losses++; st.winRun = 0; st.streak++; st.lossRun++; st.lossRunAmt = Math.round((st.lossRunAmt - profit) * 100) / 100; if (st.lossRun > st.maxLossRun) st.maxLossRun = st.lossRun; st.maxLossRunAmt = Math.max(st.maxLossRunAmt, st.lossRunAmt); }
-      if (cfg.tradeType !== 'accu') {
+      if (o.pair && o.perLeg) {
+        // Even + Odd pair: every leg advances ITS OWN recovery from ITS OWN result.
+        if (cfg.accountSwitch === 'live-demo-cycle' || o.mode === this.mode || !this.manualLive) {
+          const lst = st.legRec[this.legRecKey(m)];
+          o.legs.forEach(lg => {
+            const rc = (cfg.legRecovery && cfg.legRecovery[lg.key]) || cfg.recovery, s = lst[lg.key], lw = lg.profit > 0;
+            if (rc.method === 'winride') S.rideAdvance(rc, s.rs, lw, lg.stake, lg.profit, lg.kind);
+            else { s.step = S.advance(rc, s.step, lw); if (s.step < 0) { s.step = 0; recoveryCapStop = true; } }
+            const nx = rc.method === 'winride' ? S.rideStake(rc, s.rs, null).stake : S.nextStake(rc, s.step);
+            this.log(lg.label + ' leg ' + (lw ? 'WIN +' : 'LOSS ') + lg.profit.toFixed(2) + ' [' + rc.method + '] | next ' + lg.label + ' stake ' + nx.toFixed(2) + (rc.method === 'winride' ? ' | pool ' + s.rs.pool.toFixed(2) : ' | step ' + s.step), lw ? 'ok' : 'err');
+          });
+        }
+      } else if (cfg.tradeType !== 'accu') {
         if (cfg.accountSwitch === 'live-demo-cycle') {
           const recovery = this.recoveryState(m);
           if (cfg.recovery.method === 'winride') S.rideAdvance(cfg.recovery, recovery.rs, won, o.legStake || o.stake, profit, o.kind, o.pair ? Math.max(0, -profit) : undefined);
@@ -604,7 +627,7 @@
           else { st.step = S.advance(cfg.recovery, st.step, won); if (st.step < 0) { st.step = 0; recoveryCapStop = true; } }
         }
       }
-      if (won && hadRideLosses && cfg.recovery && cfg.recovery.method === 'winride' && cfg.recovery.entry === 'win' && cfg.recovery.crossWindowDirection) {
+      if (won && !o.perLeg && hadRideLosses && cfg.recovery && cfg.recovery.method === 'winride' && cfg.recovery.entry === 'win' && cfg.recovery.crossWindowDirection) {
         this.crossDirRemaining = Math.max(1, Math.min(100, Math.round(+cfg.recovery.crossWindowTrades || 1)));
         this.crossDirectionWaitLogged = false;
         this.log('Arm After Next Win triggered: the next ' + this.crossDirRemaining + ' trade' + (this.crossDirRemaining === 1 ? '' : 's') + ' will copy the other window’s latest direction.', 'warn');
