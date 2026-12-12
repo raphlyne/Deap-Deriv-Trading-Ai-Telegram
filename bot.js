@@ -448,7 +448,7 @@
       let mode = this.mode; const paper = mode === 'live' && cfg.accountSwitch === 'live-demo-cycle' && !this.realLiveOn();
       if (mode === 'live' && !paper && !this.live) { this.busy = false; this.log('Live account is not connected. No trade was placed.', 'warn'); return; }
       const tc = this.clientFor(mode, paper), t0 = Date.now();
-      if (tc.orderCooldownUntil > Date.now()) { this.busy = false; if (!this.rateLimitNoticeAt || Date.now() - this.rateLimitNoticeAt > 10000) { this.rateLimitNoticeAt = Date.now(); this.log('Deriv rate limit: pausing new order requests for ' + Math.ceil((tc.orderCooldownUntil - Date.now()) / 1000) + 's. Scanner remains active; no stale signal will be replayed.', 'warn'); } return; }
+      if (tc.orderCooldownUntil > Date.now()) { this.busy = false; if (!this.rateLimitNoticeAt || Date.now() - this.rateLimitNoticeAt > 10000) { this.rateLimitNoticeAt = Date.now(); this.log('Deriv request limit hit: waiting ' + Math.ceil((tc.orderCooldownUntil - Date.now()) / 1000) + 's, then trading continues automatically (the app now paces itself to the limit). Scanner stays active; no stale signal is replayed.', 'warn'); } return; }
       try {
         // Direct / counter pattern for every Rise/Fall direction: N direct trades, then M counter (opposite) trades, then repeat. M = 0 means always direct.
         if (tt === 'risefall') { const dN = Math.max(0, Math.round(+cfg.patternDirect || 0)), cN = Math.max(0, Math.round(+cfg.patternCounter || 0));
@@ -501,7 +501,7 @@
     // Both contracts are bought at the same moment (in parallel). stake = money on EACH leg.
     async tradePair(stake) {
       const cfg = this.cfg; this.busy = true; const per = stake && typeof stake === 'object' ? stake : null, amtOf = l => per ? per[l.key].stake : stake; const mode = this.mode, paper = mode === 'live' && cfg.accountSwitch === 'live-demo-cycle' && !this.realLiveOn(), tc = this.clientFor(mode, paper), t0 = Date.now();
-      if (tc.orderCooldownUntil > Date.now()) { this.busy = false; if (!this.rateLimitNoticeAt || Date.now() - this.rateLimitNoticeAt > 10000) { this.rateLimitNoticeAt = Date.now(); this.log('Deriv rate limit: pausing new paired orders for ' + Math.ceil((tc.orderCooldownUntil - Date.now()) / 1000) + 's.', 'warn'); } return; }
+      if (tc.orderCooldownUntil > Date.now()) { this.busy = false; if (!this.rateLimitNoticeAt || Date.now() - this.rateLimitNoticeAt > 10000) { this.rateLimitNoticeAt = Date.now(); this.log('Deriv request limit hit: waiting ' + Math.ceil((tc.orderCooldownUntil - Date.now()) / 1000) + 's.', 'warn'); } return; }
       try {
         const legs = this.pairLegs(), sym = tc.modern ? 'underlying_symbol' : 'symbol';
         const buyOne = async l => {

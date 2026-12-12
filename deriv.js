@@ -9,6 +9,29 @@
       this.retryTimer = null; this.retry = 0; this.pinger = null; this.watch = null;
       // Serialize order requests and back off after broker rate-limit responses.
       this.orderQueue = Promise.resolve(); this.lastOrderAt = 0; this.orderCooldownUntil = 0; this.rateLimitCount = 0; this.orderSpacingMs = 1500;
+      // Request governor: remembers when each request left, learns the broker's real per-minute allowance the first time it is hit,
+      // then WAITS for room instead of sending a request that would be rejected (and instead of a long trading pause).
+      this.reqLog = []; this.budgetWindowMs = 60000; this.learnedBudget = null; this.budgetWaits = 0;
+    }
+    pruneReqLog() { const now = Date.now(); while (this.reqLog.length && now - this.reqLog[0] > this.budgetWindowMs) this.reqLog.shift(); return this.reqLog.length; }
+    // Wait until `need` more requests fit inside the learned allowance. No-op until the broker has told us its limit once.
+    async waitForBudget(need) {
+      if (!this.learnedBudget) return;
+      for (let guard = 0; guard < 400; guard++) {
+        const used = this.pruneReqLog();
+        if (!used || used + need <= this.learnedBudget) return;
+        const idx = Math.min(used - 1, Math.max(0, used + need - this.learnedBudget - 1));
+        this.budgetWaits++;
+        await new Promise(r => setTimeout(r, Math.min(5000, Math.max(100, this.reqLog[idx] + this.budgetWindowMs - Date.now() + 30))));
+      }
+    }
+    // Called when the broker rejects a request for rate limiting: remember the allowance and use a SHORT pause (the governor does the rest).
+    noteRateLimit(e) {
+      const used = this.pruneReqLog();
+      this.learnedBudget = Math.max(8, Math.min(this.learnedBudget || 1e9, used - 4));
+      this.rateLimitCount = Math.min(4, this.rateLimitCount + 1);
+      const delay = Math.min(8000, 2000 * Math.pow(2, this.rateLimitCount - 1));
+      this.orderCooldownUntil = Date.now() + delay; if (e) e.orderCooldownMs = delay;
     }
     endpoint() { return this.url + (this.url.includes('?') ? '&' : '?') + 'app_id=' + encodeURIComponent(this.appId); }
     handle(type, fn) { (this.on[type] = this.on[type] || []).push(fn); }
@@ -111,6 +134,7 @@
         const run = async () => {
           const wait = Math.max(0, this.orderSpacingMs - (Date.now() - this.lastOrderAt));
           if (wait) await new Promise(r => setTimeout(r, wait));
+          await this.waitForBudget(obj.buy ? 3 : 1); // an order also needs its result stream + cleanup
           if (Date.now() < this.orderCooldownUntil) {
             const left = Math.ceil((this.orderCooldownUntil - Date.now()) / 1000);
             throw Object.assign(new Error('Deriv order rate-limit cooldown: retrying after ' + left + 's; no duplicate order was sent.'), { code: 'RateLimitCooldown' });
@@ -118,12 +142,7 @@
           this.lastOrderAt = Date.now();
           try { const result = await this._sendNow(obj, timeout); this.rateLimitCount = 0; return result; }
           catch (e) {
-            if (this.isRateLimitError(e)) {
-              this.rateLimitCount = Math.min(5, this.rateLimitCount + 1);
-              const delay = Math.min(60000, 10000 * Math.pow(2, this.rateLimitCount - 1));
-              this.orderCooldownUntil = Date.now() + delay;
-              e.orderCooldownMs = delay;
-            }
+            if (this.isRateLimitError(e)) this.noteRateLimit(e);
             throw e;
           }
         };
@@ -139,6 +158,7 @@
       const run = async () => {
         const wait = Math.max(0, this.orderSpacingMs - (Date.now() - this.lastOrderAt));
         if (wait) await new Promise(r => setTimeout(r, wait));
+        await this.waitForBudget(objs.length * 3);
         if (Date.now() < this.orderCooldownUntil) {
           const left = Math.ceil((this.orderCooldownUntil - Date.now()) / 1000);
           const reason = Object.assign(new Error('Deriv order rate-limit cooldown: retrying after ' + left + 's; no duplicate order was sent.'), { code: 'RateLimitCooldown' });
@@ -147,11 +167,8 @@
         this.lastOrderAt = Date.now();
         const out = await Promise.allSettled(objs.map(o => this._sendNow(o, timeout)));
         const limited = out.find(r => r.status === 'rejected' && this.isRateLimitError(r.reason));
-        if (limited) {
-          this.rateLimitCount = Math.min(5, this.rateLimitCount + 1);
-          const delay = Math.min(60000, 10000 * Math.pow(2, this.rateLimitCount - 1));
-          this.orderCooldownUntil = Date.now() + delay; limited.reason.orderCooldownMs = delay;
-        } else if (out.every(r => r.status === 'fulfilled')) this.rateLimitCount = 0;
+        if (limited) this.noteRateLimit(limited.reason);
+        else if (out.every(r => r.status === 'fulfilled')) this.rateLimitCount = 0;
         return out;
       };
       const task = this.orderQueue.then(run, run);
@@ -161,7 +178,7 @@
     _sendNow(obj, timeout = 15000) {
       return new Promise((res, rej) => {
         if (!this.ws || this.ws.readyState !== 1) return rej(new Error('Not connected'));
-        const id = this.rid++, ws = this.ws;
+        const id = this.rid++, ws = this.ws; if (!obj.ping) this.reqLog.push(Date.now());
         const t = setTimeout(() => { this.pending.delete(id); rej(new Error('Request timed out')); }, timeout);
         this.pending.set(id, { res, rej, t });
         try { ws.send(JSON.stringify({ ...obj, req_id: id })); }
