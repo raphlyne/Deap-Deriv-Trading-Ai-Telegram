@@ -4,6 +4,8 @@
   // Tick-driven = trades start on every tick (digit types, accumulators, and Rise/Fall with a tick expiry). No candles, no signals.
   // Follow forecast = Rise/Fall (any expiry) that forecasts the price over the chosen expiry and opens the forecast direction.
   const forecastMode = c => (c.tradeType || 'risefall') === 'risefall' && c.side === 'forecast';
+  // Follow last digit: Even/Odd side follows the parity of the last digit; Match/Differ trades the last digit itself.
+  const followLastMode = c => ((c.tradeType === 'evenodd' && c.side === 'last') || (c.tradeType === 'matchdiff' && c.digitMode === 'last'));
   const tickDriven = c => ((c.tradeType || 'risefall') !== 'risefall') || c.durationUnit === 't' || forecastMode(c);
   // Signal mode = Rise/Fall that follows the detected trend (EMA / RSI / candle). Always on for seconds/minutes expiry; optional for tick expiry (Side = Follow signals).
   const sigMode = c => (c.tradeType || 'risefall') === 'risefall' && !forecastMode(c) && (c.durationUnit !== 't' || c.side === 'signal');
@@ -95,7 +97,7 @@
     log(t, kind) { this.n({ type: 'log', text: t, kind: kind || 'info' }); }
     emitStats() { this.n({ type: 'stats', stats: this.stats, open: this.open, mode: this.mode }); }
     async start(cfg) {
-      this.usedSeq = -1; this.usedAccuSeq = -1; this.patPos = 0; this.crossDirRemaining = 0; this.crossDirectionWaitLogged = false; this.lastTradePlan = null; this.lastTradeSignal = null; this.pendingCandleClose = false;
+      this.usedSeq = -1; this.usedAccuSeq = -1; this.followState = null; this.followSeq = -1; this.patPos = 0; this.crossDirRemaining = 0; this.crossDirectionWaitLogged = false; this.lastTradePlan = null; this.lastTradeSignal = null; this.pendingCandleClose = false;
       if (this.running) return; await this.watchQ.catch(() => {});
       const prev = this.cfg, reuse = !this.sym && this.watching && prev && prev.symbol === cfg.symbol && sigMode(prev) === sigMode(cfg) && (!sigMode(cfg) || prev.granularity === cfg.granularity);
       this.cfg = cfg; this.running = true; this.sym = null; this.switching = false; this.stepLossRun = 0; this.stepTried = new Set(); this.sinceClose = 0; this.altFlip = false; this.digit09Flip = false; if (cfg.accountSwitch === 'live-demo-cycle') { this.manualLive = false; } this.mode = cfg.accountSwitch === 'live-demo-cycle' ? 'live' : (this.manualLive && this.live ? 'live' : 'demo'); if (this.mode === 'demo') this.manualLive = false; clearInterval(this.wd); this.wd = setInterval(() => this.watch(), 1000); if (this.wd && this.wd.unref) this.wd.unref(); this.stats = this.freshStats(); this.syncRecoveryDisplay();
@@ -293,13 +295,42 @@
       } else if (sigMode(cfg)) {
         sig = S.signal(this.candles.concat(this.cur ? [this.cur] : []), cfg.signal); this.n({ type: 'signal', sig });
         if (sig.dir) plan = { type: sig.dir, label: sig.dir === 'CALL' ? 'RISE' : 'FALL', up: sig.dir === 'CALL' };
+      } else if (followLastMode(cfg)) {
+        const fl = this.followLastPlan(); if (!fl) return; // waiting for the next tick / for the N ticks to pass; never replays an old digit
+        plan = fl.plan; sig = fl.sig;
       } else plan = this.plan();
       // At expiry, if the strategy cannot form a fresh direction without a new tick,
       // continue with its last accepted direction instead of leaving a gap.
-      if (!plan && expiryReentry && !(cfg.tradeType === 'evenodd' && cfg.side === 'ai') && this.lastTradePlan) { plan = Object.assign({}, this.lastTradePlan); sig = this.lastTradeSignal || sig; }
+      if (!plan && expiryReentry && !(cfg.tradeType === 'evenodd' && cfg.side === 'ai') && !followLastMode(cfg) && this.lastTradePlan) { plan = Object.assign({}, this.lastTradePlan); sig = this.lastTradeSignal || sig; }
       if (!plan) return;
       if (plan.aiConfidence != null && cfg.tradeType !== 'touchnotouch') { sig = { parts: { ai: plan.aiReason }, agree: plan.aiConfidence }; this.n({ type: 'signal', sig: { dir: plan.up ? 'CALL' : 'PUT', label: plan.label, reason: plan.aiReason, confidence: plan.aiConfidence, parts: sig.parts } }); }
       this.trade(plan, this.stakeFor(sig), sig);
+    }
+    // Last digit of the most recent tick, using the market's own decimal places. null until a tick is known.
+    lastDigit() {
+      const t = this.ticks && this.ticks[this.ticks.length - 1]; if (!t || !isFinite(+t.q)) return null;
+      const pip = Number.isInteger(+this.pip) && +this.pip >= 0 && +this.pip <= 8 ? +this.pip : 2, s = (+t.q).toFixed(pip), d = +s[s.length - 1];
+      return d >= 0 && d <= 9 ? d : null;
+    }
+    // Follow last digit. 'now': trade the digit just seen. 'after': remember the digit, wait N more digit ticks, then trade THAT digit.
+    // Every tick is looked at once; a trade is only built from a digit that was actually seen in this cycle.
+    followLastPlan() {
+      const c = this.cfg, seq = this.tickSeq || 0, tt = c.tradeType;
+      if (seq === this.followSeq) return null; this.followSeq = seq;
+      const d = this.lastDigit(); if (d == null) return null;
+      const n = Math.max(1, Math.min(50, Math.round(+c.followTicks || 1))), wait = c.followTiming === 'after';
+      let f = this.followState;
+      if (!f) { f = this.followState = { digit: d, left: wait ? n : 0 }; if (wait) this.log('Follow last digit: saw ' + d + ' - waiting ' + n + ' digit tick' + (n > 1 ? 's' : '') + ' before entering.', 'info'); }
+      else if (f.left > 0) f.left--;
+      if (f.left > 0) return null;
+      const digit = f.digit; this.followState = null;
+      if (tt === 'evenodd') {
+        const even = digit % 2 === 0;
+        return { plan: { type: even ? 'DIGITEVEN' : 'DIGITODD', label: (even ? 'EVEN' : 'ODD') + ' (follows last digit ' + digit + ')', up: even }, sig: { parts: { lastDigit: String(digit) + (wait ? ' (after ' + n + ' ticks)' : '') } } };
+      }
+      let side = c.side || 'a'; if (side === 'alt') { side = this.altFlip ? 'b' : 'a'; this.altFlip = !this.altFlip; } else if (side === 'rand') side = Math.random() < 0.5 ? 'a' : 'b';
+      const differ = side === 'b';
+      return { plan: { type: differ ? 'DIGITDIFF' : 'DIGITMATCH', label: (differ ? 'DIFFER ' : 'MATCH ') + digit + ' (last digit)', up: !differ, barrier: String(digit) }, sig: { parts: { lastDigit: String(digit) + (wait ? ' (after ' + n + ' ticks)' : '') } } };
     }
     // Touch/No Touch AI: 100-tick drift + momentum + realised volatility model.
     // It estimates first-passage probability to each relative barrier over the selected expiry.
