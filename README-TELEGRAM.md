@@ -1,6 +1,6 @@
-# Deap Ai Telegram Mini App — v2.6.19
+# Deap Ai Telegram Mini App — v2.6.20
 
-This folder is the static HTTPS website build of Deap Ai Deriv Bot v2.6.19, prepared for Telegram Mini Apps. It is built from the desktop project's `app/` files using its existing mobile build process, so it includes the current app scripts and styles rather than the older prebuilt mobile copy.
+This folder is the static HTTPS website build of Deap Ai Deriv Bot v2.6.20, prepared for Telegram Mini Apps. It is built from the desktop project's `app/` files using its existing mobile build process, so it includes the current app scripts and styles rather than the older prebuilt mobile copy.
 
 ## Publish it with GitHub Pages
 
@@ -37,8 +37,9 @@ You can also configure the Mini App through BotFather's Mini App settings / main
 
 `index.html`, `style.css`, `strategy.js`, `deriv.js`, `bot.js`, `ui.js`, `layout.js`, `logo.png`, `pwa.js`, `telegram-webapp.js`, `manifest.webmanifest`, `sw.js`, and `icons/` are the app files. Keep their relative folder structure unchanged.
 
-## What's new in v2.6.19
+## What's new in v2.6.20
 - **Paired: 2 trades at once → Even + Odd (digits)**: opens an EVEN and an ODD contract together, each with its own recovery panel (Fixed, Paroli, Martingale, Fibonacci or Win-Ride, with its own stakes). Each leg advances only from its own win or loss.
 - **Pairs are placed at the same instant**: both legs of any paired trade are now sent together instead of 1.5 s apart.
 - **Rate-limit pauses are short and self-correcting**: the app learns Deriv's real request allowance after the first rejection and paces itself, instead of stopping trading for 10-60 seconds.
 - **Follow last digit** (Even / Odd and Matches / Differs): the trade follows the last digit, either immediately or after N digit ticks (the digit is read first, then traded after N ticks).
+- **Faster orders**: the 1.5 s wait between orders is now 0.25 s, and the order log shows queue time vs network time.

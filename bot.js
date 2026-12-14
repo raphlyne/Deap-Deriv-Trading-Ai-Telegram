@@ -84,6 +84,9 @@
       this.log('SWITCHED TO LIVE. ' + (this.open && this.open.mode === 'demo' ? 'The open demo trade finishes on demo; the ' : 'The ') + 'next trade uses REAL money, ' + (cont ? 'continuing step ' + st.step : 'starting at the base stake') + '.', 'warn');
       this.n({ type: 'mode', mode: 'live', manual: true, liveId: this.live.account && this.live.account.loginid }); this.emitStats(); this.next(); return true;
     }
+    // Pause keeps the session (totals, recovery step, open trade); it only holds back new orders.
+    pause() { if (!this.running || this.paused) return false; this.paused = true; this.pendingCandleClose = false; this.disarm(); this.log('Bot paused. An open trade still finishes; no new trade until you resume.', 'warn'); this.emitStats(); return true; }
+    resume() { if (!this.running || !this.paused) return false; this.paused = false; this.usedSeq = -1; this.log('Bot resumed.', 'ok'); this.emitStats(); this.next(); return true; }
     goDemo() {
       const st = this.stats; this.manualLive = false; this.mode = 'demo'; st.demoRun = 0; st.demoLossRun = 0; st.liveRun = 0;
       this.log('Back to DEMO. The next trade is on the demo account.', 'ok'); this.n({ type: 'mode', mode: 'demo', manual: true }); this.emitStats(); this.next();
@@ -91,8 +94,9 @@
     // PAPER LIVE: in the Live → Demo cycle the 'live' state is a virtual account. It never needs a real Live connection.
     // Its orders run on the connected DEMO account (no real money). Real Live is used only when a Live account is connected
     // AND explicitly authorised (cfg.realLive === true, set by the UI from the REAL-money confirmation box).
-    realLiveOn() { return !!(this.live && this.cfg && (this.cfg.accountSwitch !== 'live-demo-cycle' || this.cfg.realLive === true)); }
-    isPaper() { return !!(this.cfg && this.cfg.accountSwitch === 'live-demo-cycle' && this.mode === 'live' && !this.realLiveOn()); }
+    realLiveOn() { return !!(this.live && this.cfg && !(this.cfg.accountSwitch === 'demo-paper' && !this.manualLive) && (this.cfg.accountSwitch !== 'live-demo-cycle' || this.cfg.realLive === true)); }
+    paperOn() { return !!(this.cfg && (this.cfg.accountSwitch === 'live-demo-cycle' || this.cfg.accountSwitch === 'demo-paper')); }
+    isPaper() { return this.paperOn() && this.mode === 'live' && !this.realLiveOn(); }
     clientFor(mode, paper) { return mode === 'live' && !paper && this.live ? this.live : this.c; }
     log(t, kind) { this.n({ type: 'log', text: t, kind: kind || 'info' }); }
     emitStats() { this.n({ type: 'stats', stats: this.stats, open: this.open, mode: this.mode }); }
@@ -100,12 +104,13 @@
       this.usedSeq = -1; this.usedAccuSeq = -1; this.followState = null; this.followSeq = -1; this.patPos = 0; this.crossDirRemaining = 0; this.crossDirectionWaitLogged = false; this.lastTradePlan = null; this.lastTradeSignal = null; this.pendingCandleClose = false;
       if (this.running) return; await this.watchQ.catch(() => {});
       const prev = this.cfg, reuse = !this.sym && this.watching && prev && prev.symbol === cfg.symbol && sigMode(prev) === sigMode(cfg) && (!sigMode(cfg) || prev.granularity === cfg.granularity);
-      this.cfg = cfg; this.running = true; this.sym = null; this.switching = false; this.stepLossRun = 0; this.stepTried = new Set(); this.sinceClose = 0; this.altFlip = false; this.digit09Flip = false; if (cfg.accountSwitch === 'live-demo-cycle') { this.manualLive = false; } this.mode = cfg.accountSwitch === 'live-demo-cycle' ? 'live' : (this.manualLive && this.live ? 'live' : 'demo'); if (this.mode === 'demo') this.manualLive = false; clearInterval(this.wd); this.wd = setInterval(() => this.watch(), 1000); if (this.wd && this.wd.unref) this.wd.unref(); this.stats = this.freshStats(); this.syncRecoveryDisplay();
+      this.cfg = cfg; this.running = true; this.paused = false; this.wonTick = 0; this.sym = null; this.switching = false; this.stepLossRun = 0; this.stepTried = new Set(); this.sinceClose = 0; this.altFlip = false; this.digit09Flip = false; if (cfg.accountSwitch === 'live-demo-cycle') { this.manualLive = false; } this.mode = cfg.accountSwitch === 'live-demo-cycle' ? 'live' : (this.manualLive && this.live ? 'live' : 'demo'); if (this.mode === 'demo') this.manualLive = false; clearInterval(this.wd); this.wd = setInterval(() => this.watch(), 1000); if (this.wd && this.wd.unref) this.wd.unref(); this.stats = this.freshStats(); this.syncRecoveryDisplay();
       if (!reuse) { // streams are already live (watching) when the market did not change - no waiting
         await this.unsub(); this.candles = []; this.cur = null; this.ticks = [];
         try { await this.subscribe(); } catch (e) { this.running = false; this.watching = false; throw e; }
       }
       this.watching = true; if (this.stepOn()) this.startScan();
+      this.disarm(); if (+cfg.entryDelay > 0) { await this.measurePing(); await this.measurePing(); clearInterval(this.pingTimer); this.pingTimer = setInterval(() => this.measurePing(), 10000); if (this.pingTimer.unref) this.pingTimer.unref(); this.log('Entry delay ' + (+cfg.entryDelay).toFixed(1) + 's: every trade is bought at that point of Deriv’s second (ping ' + (this.rtt == null ? 'unknown' : this.rtt + ' ms') + ').', 'info'); }
       this.log('Bot started on ' + cfg.symbol + (this.mode === 'live' ? (this.isPaper() ? ' (PAPER LIVE - virtual Live trades run on the Demo account, no real money)' : ' (LIVE account)') : '') + ' - ' + (forecastMode(cfg) ? 'Rise/Fall following the FORECAST: on every tick the price is forecast over the ' + cfg.duration + cfg.durationUnit + ' expiry; trades open in the forecast direction when confidence is at least ' + (cfg.forecastMinConf || 55) + '%.' : tickDriven(cfg) ? (cfg.tradeType === 'evenodd' && cfg.side === 'ai' ? 'Even/Odd AI, 1-tick contracts; trades only when walk-forward accuracy and confidence pass.' : sigMode(cfg) ? 'Rise/Fall (' + cfg.duration + ' tick), trades on every tick in the direction of the signals (' + cfg.signal.methods.join(' + ') + ' on ' + cfg.granularity / 60 + 'm candles).' : this.typeName() + ', trades on every tick (no signals, no candles).') : 'Rise/Fall (' + cfg.granularity / 60 + 'm candles). Waiting for the next candle close.'), 'ok'); this.emitStats();
     }
     async unsub() {
@@ -129,7 +134,11 @@
     updateCfg(cfg) {
       const old = this.cfg; if (!old || JSON.stringify(old) === JSON.stringify(cfg)) return; this.cfg = cfg;
       if (this.running && cfg.accountSwitch === 'live-demo-cycle' && old.accountSwitch !== 'live-demo-cycle') { this.manualLive = false; this.mode = 'live'; this.stats.liveRun = 0; this.stats.demoRun = 0; this.stats.demoLossRun = 0; this.syncRecoveryDisplay(); this.log('Live → Demo cycle enabled. The next trade is ' + (this.isPaper() ? 'PAPER LIVE (virtual, runs on the Demo account).' : 'LIVE (real money).'), 'warn'); this.n({ type: 'mode', mode: 'live', paper: this.isPaper(), liveId: this.live && this.live.account && this.live.account.loginid }); }
+      // Changing the switching strategy mid-session must never turn a virtual Live state into real-money trading.
+      if (old.accountSwitch !== cfg.accountSwitch && cfg.accountSwitch !== 'live-demo-cycle' && this.mode === 'live' && !this.manualLive) { this.mode = 'demo'; this.stats.demoRun = 0; this.stats.liveRun = 0; this.n({ type: 'mode', mode: 'demo' }); }
       const tm = tickDriven;
+      if (old.entryDelay !== cfg.entryDelay || old.symbol !== cfg.symbol) { this.disarm(); this.lags = []; }
+      if (this.running && +cfg.entryDelay > 0 && !(+old.entryDelay > 0)) { this.measurePing(); clearInterval(this.pingTimer); this.pingTimer = setInterval(() => this.measurePing(), 10000); if (this.pingTimer.unref) this.pingTimer.unref(); }
       if (this.running && (old.symbol !== cfg.symbol || old.granularity !== cfg.granularity || tm(old) !== tm(cfg) || sigMode(old) !== sigMode(cfg))) this.resubscribe();
       else if (this.running) { if (this.stepOn() && !this.scanOn) this.startScan(); else if (!this.stepOn() && this.scanOn) this.stopScan(true); }
       if (this.mode === 'live' && !this.manualLive && cfg.accountSwitch !== 'live-demo-cycle' && !(cfg.liveAfter > 0)) { this.mode = 'demo'; this.stats.demoRun = 0; this.stats.liveRun = 0; this.log('Live switching turned off - next trade is on DEMO.', 'warn'); this.n({ type: 'mode', mode: 'demo' }); }
@@ -209,7 +218,7 @@
       finally { this.switching = false; }
     }
     async stop(reason) {
-      if (!this.running) return; this.running = false; clearInterval(this.wd); // market streams stay on (watching)
+      if (!this.running) return; this.running = false; this.paused = false; this.disarm(); clearInterval(this.pingTimer); clearInterval(this.wd); // market streams stay on (watching)
       if (this.scanOn) this.stopScan(true); // back to your own market, scan streams off
       this.log('Bot stopped' + (reason ? ': ' + reason : '') + '.', reason ? 'warn' : 'info'); this.emitStats(); this.n({ type: 'stopped', reason });
     }
@@ -243,20 +252,124 @@
       if (this.scanOn && tsym && isSteps(tsym) && isFinite(+t.quote)) { this.bufPush(tsym, t); const nw = Date.now(); if (nw - (this.lastScanUi || 0) > 1000) { this.lastScanUi = nw; this.n({ type: 'scan', scores: this.scanScores(), active: this.activeSym(), home: this.cfg.symbol }); } }
       if (!(this.running || this.watching) || !t || (tsym && tsym !== this.activeSym())) return;
       const q = +t.quote, okQ = isFinite(q); if (okQ) { this.ticks.push({ t: t.epoch, q }); this.tickSeq = (this.tickSeq || 0) + 1; if (this.ticks.length > 2048) this.ticks.splice(0, 256); if (t.pip_size != null) this.pip = +t.pip_size; if (this.open) { this.open.tickN = (this.open.tickN || 0) + 1; if (this.open.dir === 'ACCU') this.open.ticks = Math.max(this.open.ticks || 0, this.open.tickN); if (this.open.dir === 'ACCU' && this.cfg.accuMax > 0 && this.open.tickN >= this.cfg.accuMax) this.requestAccumulatorExit('maximum ' + this.cfg.accuMax + ' ticks reached'); } }
+      if (okQ && isFinite(+t.epoch)) { this.lags = (this.lags || []).concat(Date.now() - t.epoch * 1000).slice(-30); }
+      if (okQ) { this.lastTickAt = Date.now(); this.fastSettle(); }
       if (this.running && tickDriven(this.cfg)) this.next(); // decide and SEND the order first - screen updates come after
       if (okQ) { const now = Date.now(), uiInterval = this.fastUi ? 1000 : 250; if (now - this.lastTickUiAt >= uiInterval) { this.lastTickUiAt = now; this.n({ type: 'ticks', ticks: this.ticks, pip: this.pip }); } }
       if (!this.running) return this.preview();
     }
+    // ---------- Timed entry: digit trades, 1 tick, on 1-second markets ----------
+    // Buys at a fixed point of each second on Deriv's clock (estimated from tick times and ping), and reads the result from the deciding tick.
+    // Entry timing applies to every trade mode.
+    timedOn() { return !!(this.cfg && +this.cfg.entryDelay > 0); }
+    fastOn() {
+      const c = this.cfg; if (!c || !(+c.entryDelay > 0) || +c.duration !== 1) return false;
+      const digits = ['evenodd', 'overunder', 'matchdiff'].includes(c.tradeType) || (c.tradeType === 'dual' && ['eo', 'ou'].includes(c.dualMode));
+      if (!digits) return false;
+      const t = this.ticks.slice(-11); if (t.length < 3) return false;
+      const gaps = t.slice(1).map((x, i) => x.t - t[i].t).sort((a, b) => a - b); return gaps[Math.floor(gaps.length / 2)] === 1;
+    }
+    serverNow() { return this.lags && this.lags.length ? Date.now() - Math.min(...this.lags) + (this.rtt || 0) / 2 : null; }
+    async measurePing() {
+      const t0 = Date.now(); try { await this.c.send({ ping: 1 }, 5000); } catch (_) { return; }
+      this.pings = (this.pings || []).concat(Date.now() - t0).slice(-6); this.rtt = Math.min(...this.pings);
+    }
+    disarm() { clearTimeout(this.entryTimer); this.entryTimer = null; this.armed = null; }
+    tickGap() { const t = this.ticks.slice(-11); if (t.length < 2) return 1; const g = t.slice(1).map((x, i) => x.t - t[i].t).sort((a, b) => a - b); return Math.max(1, g[Math.floor(g.length / 2)]); }
+    // Buy entryDelay after the latest tick's second on Deriv's clock. If that moment has passed, wait for the next tick.
+    arm(options) {
+      if (this.armed || !this.running) return; const now = this.serverNow(), tick = this.ticks[this.ticks.length - 1]; if (now == null || !tick) return;
+      let at = tick.t * 1000 + Math.round(+this.cfg.entryDelay * 1000);
+      if (at < now) { if (Date.now() - (this.lastTickAt || 0) > 100 || now - at > (this.rtt || 0) / 2 + 100) return; at = now; } // delay shorter than the ping: buy as the tick lands
+      const armed = this.armed = { sec: tick.t, at, reentry: !!(options && options.expiryReentry) };
+      const fire = () => {
+        if (this.armed !== armed || !this.running) return;
+        const left = armed.at - this.serverNow();
+        if (left > 4) { this.entryTimer = setTimeout(fire, left - 3); return; }
+        while (this.serverNow() < armed.at) { /* last few milliseconds */ }
+        const last = this.ticks[this.ticks.length - 1];
+        this.armed = null;
+        if (!last || last.t !== armed.sec) return; // a newer digit is already in: skip, it arms again
+        this.entryInfo = { sec: armed.sec, gap: this.tickGap(), offset: Math.round(this.serverNow() - armed.sec * 1000) };
+        this.next({ timed: true, expiryReentry: armed.reentry });
+      };
+      this.entryTimer = setTimeout(fire, Math.max(0, at - now - 3));
+    }
+    // Candle strategies: after the signal, hold the order until the entry point of the second.
+    async waitEntry() {
+      const now = this.serverNow(); if (now == null) return;
+      let sec = Math.floor(now / 1000); const delay = Math.round(+this.cfg.entryDelay * 1000); if (sec * 1000 + delay < now) sec++;
+      await new Promise(r => setTimeout(r, Math.max(0, sec * 1000 + delay - now)));
+      this.entryInfo = { sec, gap: 1, offset: Math.round(this.serverNow() - sec * 1000) };
+    }
+    // Over/Under filter: trade only when the last digit is one you picked. Nothing picked = no filter.
+    overUnderAllows() { const list = this.cfg.triggerDigits || []; return !list.length || list.includes(this.lastDigit()); }
+    // Even/Odd filter: trade only when the last digit has the chosen parity. Unless "count the winning digit" is on,
+    // the digit that just won a trade is ignored and a newer one is needed.
+    evenOddAllows() {
+      const c = this.cfg, want = c.eoTrigger; if (want !== 'even' && want !== 'odd') return true;
+      const last = this.ticks[this.ticks.length - 1], d = this.lastDigit(); if (!last || d == null) return false;
+      if (!c.countWinDigit && this.wonTick && last.t <= this.wonTick) return false;
+      return d % 2 === (want === 'even' ? 0 : 1);
+    }
+    digitWon(type, barrier, d) {
+      return { DIGITEVEN: d % 2 === 0, DIGITODD: d % 2 === 1, DIGITOVER: d > +barrier, DIGITUNDER: d < +barrier, DIGITMATCH: d === +barrier, DIGITDIFF: d !== +barrier }[type];
+    }
+    // The deciding tick of a 1-tick digit contract is the first tick after its start time.
+    fastSettle() {
+      const o = this.open; if (!o || !o.fast) return;
+      const tick = this.ticks.find(x => x.t > o.startEpoch); if (!tick) return;
+      const s = (+tick.q).toFixed(this.pip), d = +s[s.length - 1], legs = o.pair ? o.legs : [o];
+      if (legs.some(x => this.digitWon(o.pair ? x.type : o.dir, x.barrier, d) === undefined)) return;
+      legs.forEach(x => {
+        const won = this.digitWon(o.pair ? x.type : o.dir, x.barrier, d);
+        x.profit = Math.round((won ? x.payout - x.buyPrice : -x.buyPrice) * 100) / 100; x.done = true; x.subId = null; // keep the subscription open for Deriv's confirmation
+        this.verifyResult(o, x.id, x.profit);
+      });
+      this.log('Deciding digit ' + d + ' (fast result, checking with Deriv).', 'info');
+      if (o.pair) return this.settlePair();
+      this.settle({ profit: o.profit, contract_id: o.id, exit_spot: tick.q, exit_tick_time: tick.t });
+    }
+    // One subscription per contract: Deriv pushes the result itself as soon as it settles. No polling, so it stays inside the request limit.
+    watchResult(o) {
+      if (!this.checks) this.checks = new Map(); const tc = this.clientFor(o.mode, o.paper);
+      (o.pair ? o.legs : [o]).forEach(x => {
+        const chk = { o, tc, profit: null, sid: null, since: 0, timer: null }; this.checks.set(x.id, chk);
+        tc.send({ proposal_open_contract: 1, contract_id: x.id, subscribe: 1 }, 10000).catch(e => { if (this.checks.get(x.id) === chk) this.log('Could not watch contract ' + x.id + ': ' + e.message, 'warn'); });
+      });
+    }
+    verifyResult(o, id, profit) {
+      const chk = this.checks && this.checks.get(id); if (!chk) return; chk.profit = profit; chk.since = Date.now();
+      chk.timer = setTimeout(() => { this.dropCheck(id, chk); this.log('Deriv has not confirmed contract ' + id + ' yet. Check your statement.', 'warn'); }, 15000);
+      if (chk.timer.unref) chk.timer.unref();
+    }
+    dropCheck(id, chk) { clearTimeout(chk.timer); this.checks.delete(id); if (chk.sid) chk.tc.send({ forget: chk.sid }).catch(() => {}); }
+    // Returns true when this message belongs to a trade that was already settled from the tick.
+    onCheck(c, sid) {
+      const chk = this.checks && this.checks.get(c.contract_id); if (!chk) return false; if (sid) chk.sid = sid;
+      const final = c.is_sold || c.status === 'won' || c.status === 'lost';
+      if (chk.profit == null) { if (final) { clearTimeout(chk.timer); this.checks.delete(c.contract_id); } return false; } // still open here: the normal path handles it
+      if (!final) return true;
+      this.dropCheck(c.contract_id, chk);
+      const o = chk.o, diff = Math.round((+c.profit - chk.profit) * 100) / 100;
+      if (Math.abs(diff) < 0.02) { this.log('Deriv confirmed the result ' + (Date.now() - chk.since) + ' ms after the digit.', 'info'); return true; }
+      const st = this.stats, pk = o.mode === 'live' ? 'pnlLive' : 'pnlDemo'; st.pnl = Math.round((st.pnl + diff) * 100) / 100; st[pk] = Math.round((st[pk] + diff) * 100) / 100;
+      this.log('Deriv result differs from the fast result on contract ' + c.contract_id + ' (Deriv: ' + (+c.profit).toFixed(2) + '). Totals corrected; win/loss counts and recovery step may be wrong.', 'err');
+      this.emitStats(); this.stop('fast result did not match Deriv'); return true;
+    }
     // Tick-driven types: start the next trade right now (no waiting for a tick, no gap).
     next(options) {
       const expiryReentry = !!(options && options.expiryReentry);
-      if (!this.running || !this.cfg || !tickDriven(this.cfg) || this.open || this.busy || this.switching || Date.now() < this.stats.cooldownUntil) return;
+      if (!this.running || this.paused || !this.cfg || !tickDriven(this.cfg) || this.open || this.busy || this.switching || Date.now() < this.stats.cooldownUntil) return;
       const cfg = this.cfg;
+      // Timed entry: only the timer may place the trade.
+      if (!(options && options.timed) && this.timedOn()) { this.arm(options); return; }
       // Normal accumulator entries are limited to one per market tick. An expiry-triggered
       // continuation is intentional and must not wait for another tick.
       if (cfg.tradeType === 'accu') { const seq = this.tickSeq || 0; if (this.usedAccuSeq === seq && !expiryReentry) return; this.usedAccuSeq = seq; }
       if (cfg.tradeType === 'dual') { this.tradePair(cfg.dualMode === 'eo' ? this.legStakes() : this.stakeFor({ parts: {} })); return; }
       let plan = null, sig = { parts: {} };
+      const altWas = this.altFlip, flip09Was = this.digit09Flip;
       if (cfg.tradeType === 'evenodd' && cfg.side === 'ai') {
         const seq = this.tickSeq || 0;
         if (seq <= (this.evenOddAISeq || 0)) return;
@@ -303,6 +416,16 @@
       // continue with its last accepted direction instead of leaving a gap.
       if (!plan && expiryReentry && !(cfg.tradeType === 'evenodd' && cfg.side === 'ai') && !followLastMode(cfg) && this.lastTradePlan) { plan = Object.assign({}, this.lastTradePlan); sig = this.lastTradeSignal || sig; }
       if (!plan) return;
+      if (cfg.tradeType === 'evenodd' && !this.evenOddAllows()) {
+        this.altFlip = altWas;
+        if (Date.now() - (this.eoWaitAt || 0) > 15000) { this.eoWaitAt = Date.now(); this.log(plan.label + ': waiting for a new ' + cfg.eoTrigger + ' last digit.', 'info'); }
+        return;
+      }
+      if (cfg.tradeType === 'overunder' && !this.overUnderAllows()) {
+        this.altFlip = altWas; this.digit09Flip = flip09Was; // a skipped digit must not move the Alternate order
+        if (Date.now() - (this.ouWaitAt || 0) > 15000) { this.ouWaitAt = Date.now(); this.log(plan.label + ': waiting for last digit ' + cfg.triggerDigits.join(', ') + '.', 'info'); }
+        return;
+      }
       if (plan.aiConfidence != null && cfg.tradeType !== 'touchnotouch') { sig = { parts: { ai: plan.aiReason }, agree: plan.aiConfidence }; this.n({ type: 'signal', sig: { dir: plan.up ? 'CALL' : 'PUT', label: plan.label, reason: plan.aiReason, confidence: plan.aiConfidence, parts: sig.parts } }); }
       this.trade(plan, this.stakeFor(sig), sig);
     }
@@ -474,9 +597,11 @@
       return { type, label: name + (hasDigit ? ' ' + d : ''), up: side !== 'b', barrier: hasDigit ? String(d) : undefined };
     }
     async trade(plan, stake, sig) {
+      if (this.paused) return;
       const sourcePlan = plan && Object.assign({}, plan);
       const cfg = this.cfg, tt = cfg.tradeType || 'risefall', digit = ['evenodd', 'overunder', 'matchdiff'].includes(tt), multiplier = tt === 'multiplier'; this.busy = true;
-      let mode = this.mode; const paper = mode === 'live' && cfg.accountSwitch === 'live-demo-cycle' && !this.realLiveOn();
+      if (this.timedOn() && !tickDriven(cfg)) { await this.waitEntry(); if (!this.running || this.paused || this.open) { this.busy = false; return; } }
+      let mode = this.mode; const paper = this.isPaper();
       if (mode === 'live' && !paper && !this.live) { this.busy = false; this.log('Live account is not connected. No trade was placed.', 'warn'); return; }
       const tc = this.clientFor(mode, paper), t0 = Date.now();
       if (tc.orderCooldownUntil > Date.now()) { this.busy = false; if (!this.rateLimitNoticeAt || Date.now() - this.rateLimitNoticeAt > 10000) { this.rateLimitNoticeAt = Date.now(); this.log('Deriv request limit hit: waiting ' + Math.ceil((tc.orderCooldownUntil - Date.now()) / 1000) + 's, then trading continues automatically (the app now paces itself to the limit). Scanner stays active; no stale signal is replayed.', 'warn'); } return; }
@@ -510,14 +635,20 @@
         } else { b = await this.viaProposal(tc, base, stake, tt, cfg); if (b === null) return; }
         const buyAcceptedAt = Date.now();
         const opened = { id: b.buy.contract_id, symbol: this.activeSym(), dir: plan.type, label: plan.label, growth: plan.growth || this.accuGrowth || null, up: plan.up, stake, buyPrice: +b.buy.buy_price, payout: +b.buy.payout, start: buyAcceptedAt, buyAcceptedAt, buyLatencyMs: buyAcceptedAt - t0, entry: null, ticks: 0, selling: false, mode, kind: this.lastKind || 'base', last: buyAcceptedAt, lastPollAt: 0, subId: null, paper };
+        if (this.fastOn()) { opened.startEpoch = +b.buy.start_time; opened.barrier = plan.barrier; opened.fast = opened.startEpoch > 0; }
+        if (this.timedOn()) this.logTiming(+b.buy.start_time);
         this.open = opened; this.lastTradePlan = sourcePlan; this.lastTradeSignal = sig || { parts: {} }; if (copiedPeerDirection && this.crossDirRemaining > 0) { this.crossDirRemaining--; this.log('Cross-window direction trade placed (' + (this.crossDirRemaining) + ' copied trade' + (this.crossDirRemaining === 1 ? '' : 's') + ' remaining).', 'info'); } if (tt === 'risefall') this.patPos = (this.patPos || 0) + 1; // next slot of the direct/counter pattern
         // Do not wait for this request before returning control to the trading loop/UI. The push stream is the result path.
-        this.subscribeContract(opened);
+        if (opened.fast) this.watchResult(opened); else this.subscribeContract(opened);
         this.busy = false;
-        this.log((mode === 'live' ? (paper ? 'PAPER LIVE ' : 'LIVE ') : '') + plan.label + ' ' + stake.toFixed(2) + (this.lastKind === 'recovery' ? ' [RECOVERY]' : this.lastKind === 'boost' ? ' [WIN-RIDE]' : '') + ' ' + tc.account.currency + ' on ' + this.activeSym() + ' [order ' + (Date.now() - t0) + ' ms]' + (tt === 'risefall' && Object.keys(sig.parts || {}).length ? ' (' + Object.entries(sig.parts).map(([k, v]) => k + ':' + (v || '-')).join(' ') + ')' : digit ? ' (' + base.duration + ' tick' + (base.duration > 1 ? 's' : '') + ')' : (multiplier ? ' (' + base.multiplier + 'x)' : '')), 'trade');
-        this.emitStats();
+        this.log((mode === 'live' ? (paper ? 'PAPER LIVE ' : 'LIVE ') : '') + plan.label + ' ' + stake.toFixed(2) + (this.lastKind === 'recovery' ? ' [RECOVERY]' : this.lastKind === 'boost' ? ' [WIN-RIDE]' : '') + ' ' + tc.account.currency + ' on ' + this.activeSym() + ' [order ' + (Date.now() - t0) + ' ms' + (b && b._timing ? ': ' + b._timing.queueMs + ' ms queue + ' + b._timing.networkMs + ' ms network' : '') + ']' + (tt === 'risefall' && Object.keys(sig.parts || {}).length ? ' (' + Object.entries(sig.parts).map(([k, v]) => k + ':' + (v || '-')).join(' ') + ')' : digit ? ' (' + base.duration + ' tick' + (base.duration > 1 ? 's' : '') + ')' : (multiplier ? ' (' + base.multiplier + 'x)' : '')), 'trade');
+        this.emitStats(); this.fastSettle();
       } catch (e) { this.log('Trade not placed: ' + e.message, isRateLimit(e) || e.code === 'RateLimitCooldown' ? 'warn' : 'err'); if (!isRateLimit(e) && e.code !== 'RateLimitCooldown') this.sinceClose = 0; }
       finally { this.busy = false; }
+    }
+    logTiming(startEpoch) {
+      const i = this.entryInfo; if (!i || !(startEpoch > 0)) return; this.entryInfo = null; const late = startEpoch >= i.sec + i.gap;
+      this.log('Order sent ' + (i.offset / 1000).toFixed(3) + 's into the second' + (late ? ' but reached Deriv after the next digit - choose a smaller delay.' : ', before the next digit.'), late ? 'warn' : 'info');
     }
     // Paired trades: the barriers come from your settings. TOUCH + NO TOUCH (signed offsets, + above the entry, - below) or NO TOUCH above + NO TOUCH below.
     pairLegs() {
@@ -531,7 +662,7 @@
     }
     // Both contracts are bought at the same moment (in parallel). stake = money on EACH leg.
     async tradePair(stake) {
-      const cfg = this.cfg; this.busy = true; const per = stake && typeof stake === 'object' ? stake : null, amtOf = l => per ? per[l.key].stake : stake; const mode = this.mode, paper = mode === 'live' && cfg.accountSwitch === 'live-demo-cycle' && !this.realLiveOn(), tc = this.clientFor(mode, paper), t0 = Date.now();
+      const cfg = this.cfg; this.busy = true; const per = stake && typeof stake === 'object' ? stake : null, amtOf = l => per ? per[l.key].stake : stake; const mode = this.mode, paper = this.isPaper(), tc = this.clientFor(mode, paper), t0 = Date.now();
       if (tc.orderCooldownUntil > Date.now()) { this.busy = false; if (!this.rateLimitNoticeAt || Date.now() - this.rateLimitNoticeAt > 10000) { this.rateLimitNoticeAt = Date.now(); this.log('Deriv request limit hit: waiting ' + Math.ceil((tc.orderCooldownUntil - Date.now()) / 1000) + 's.', 'warn'); } return; }
       try {
         const legs = this.pairLegs(), sym = tc.modern ? 'underlying_symbol' : 'symbol';
@@ -558,9 +689,11 @@
         if (bought.length < legs.length) this.log('Only ' + bought.length + ' of ' + legs.length + ' trades were placed - this pair is NOT complete and runs as a single trade.', 'warn');
         const t1 = Date.now(), lg = bought.map(({ l, b }) => ({ key: l.key, stake: amtOf(l), kind: per ? per[l.key].kind : undefined, id: b.contract_id, type: l.type, label: l.label, barrier: l.barrier, buyPrice: +b.buy_price, payout: +b.payout, entry: null, profit: null, done: false, subId: null }));
         const total = lg.reduce((a, x) => a + x.buyPrice, 0), opened = { pair: true, id: lg[0].id, legs: lg, dir: 'DUAL', label: lg.map(x => x.label).join(' + '), up: true, stake: Math.round(total * 100) / 100, legStake: per ? per.a.stake : stake, perLeg: !!per, buyPrice: total, payout: lg.reduce((a, x) => a + x.payout, 0), start: t1, buyAcceptedAt: t1, buyLatencyMs: t1 - t0, entry: null, ticks: 0, selling: false, mode, kind: this.lastKind || 'base', last: t1, lastPollAt: 0, subId: null, paper };
-        this.open = opened; this.subscribeContract(opened); this.busy = false;
+        const starts = bought.map(x => +x.b.start_time); if (this.fastOn() && starts.every(v => v > 0 && v === starts[0])) { opened.fast = true; opened.startEpoch = starts[0]; }
+        if (this.timedOn()) this.logTiming(starts[0]);
+        this.open = opened; if (opened.fast) this.watchResult(opened); else this.subscribeContract(opened); this.busy = false;
         this.log((mode === 'live' ? (paper ? 'PAPER LIVE ' : 'LIVE ') : '') + 'PAIR ' + (per ? lg.map(x => x.label + ' ' + x.stake.toFixed(2) + (x.kind === 'recovery' ? ' [RECOVERY]' : x.kind === 'boost' ? ' [WIN-RIDE]' : '')).join(' / ') : opened.label + ' ' + stake.toFixed(2) + ' each' + (this.lastKind === 'recovery' ? ' [RECOVERY]' : this.lastKind === 'boost' ? ' [WIN-RIDE]' : '')) + ' (' + opened.stake.toFixed(2) + ' ' + tc.account.currency + ' total) on ' + this.activeSym() + ' [order ' + (t1 - t0) + ' ms] (' + cfg.duration + cfg.durationUnit + ')', 'trade');
-        this.emitStats();
+        this.emitStats(); this.fastSettle();
       } catch (e) { this.log('Trade not placed: ' + e.message, isRateLimit(e) || e.code === 'RateLimitCooldown' ? 'warn' : 'err'); if (!isRateLimit(e) && e.code !== 'RateLimitCooldown') this.sinceClose = 0; }
       finally { this.busy = false; }
     }
@@ -580,7 +713,7 @@
       });
     }
     onContract(c, subscriptionId) {
-      if (!c || !this.open) return;
+      if (!c || this.onCheck(c, subscriptionId) || !this.open) return;
       if (this.open.pair) return this.onPairContract(c, subscriptionId);
       if (c.contract_id !== this.open.id) return;
       const o = this.open; o.last = Date.now(); if (subscriptionId) o.subId = subscriptionId;
@@ -619,7 +752,7 @@
     continueAtExpiry(previousTrade, result) {
       if (!this.running || !this.cfg || this.open || this.busy || this.switching || Date.now() < this.stats.cooldownUntil) return;
       const closeSpot = result && (result.exit_spot != null ? result.exit_spot : result.current_spot);
-      this.log('Expiry confirmed' + (closeSpot == null ? '' : ' at closing price ' + closeSpot) + ' - submitting the next trade immediately without waiting for another tick.', 'info');
+      this.log('Expiry confirmed' + (closeSpot == null ? '' : ' at closing price ' + closeSpot) + (this.timedOn() ? ' - next trade at your entry delay.' : ' - submitting the next trade immediately without waiting for another tick.'), 'info');
       if (tickDriven(this.cfg)) { this.next({ expiryReentry: true }); return; }
       let plan = null, sig = null;
       if (this.pendingCandleClose) {
@@ -637,8 +770,11 @@
       this.trade(plan, this.stakeFor(sig), sig);
     }
     settle(c, subscriptionId) {
+      // Remember which digit won, so the Even/Odd filter can skip it.
+      if (c && this.open && (this.open.pair ? 0 : +c.profit) > 0) { const last = this.ticks[this.ticks.length - 1]; this.wonTick = +(c.exit_tick_time || c.exit_spot_time) || (last ? last.t : 0); }
       const st = this.stats, cfg = this.cfg, o = this.open; if (!o) return;
       const profit = Number.isFinite(+c.profit) ? +c.profit : 0, won = profit > 0;
+      if (!o.fast || subscriptionId) (o.pair ? o.legs : [o]).forEach(x => { const k = this.checks && this.checks.get(x.id); if (k && k.profit == null) this.checks.delete(x.id); });
       const sid = subscriptionId || o.subId; if (sid) this.clientFor(o.mode, o.paper).send({ forget: sid }).catch(() => {});
       const receivedAt = Date.now(), serverEnd = +(c.sell_time || c.date_expiry || 0), resultLagMs = serverEnd > 0 ? Math.max(0, receivedAt - serverEnd * 1000) : null;
       let recoveryCapStop = false;
@@ -690,9 +826,14 @@
         }
       } else if (m === 'demo') {
         st.demoRun = won ? 0 : st.demoRun + 1;
-        if (!this.manualLive && cfg.liveAfter > 0 && this.live && st.demoRun >= cfg.liveAfter) { this.mode = 'live'; st.liveRun = 0; const cont = cfg.liveStake === 'continue'; if (!cont) { st.step = 0; st.rs = S.freshRide(); } this.log('SWITCHING TO LIVE after ' + st.demoRun + ' demo losses in a row. The next trade uses REAL money, ' + (cont ? 'continuing demo step ' + st.step : 'starting at the base stake') + '.', 'warn'); st.demoRun = 0; this.n({ type: 'mode', mode: 'live', liveId: this.live.account && this.live.account.loginid, after: cfg.liveAfter }); }
-      } else if (won) { st.liveRun = 0; if (!this.manualLive) { this.mode = 'demo'; st.demoRun = 0; this.log('Live win - back to DEMO.', 'ok'); this.n({ type: 'mode', mode: 'demo' }); } }
-      else { st.liveRun++; if (cfg.liveMax > 0 && st.liveRun >= cfg.liveMax) { this.mode = 'demo'; this.manualLive = false; st.liveRun = 0; this.n({ type: 'mode', mode: 'demo' }); return this.stop('max live losses in a row (' + cfg.liveMax + '), live P/L ' + st.pnlLive.toFixed(2)); } }
+        if (!this.manualLive && cfg.liveAfter > 0 && (this.live || cfg.accountSwitch === 'demo-paper') && st.demoRun >= cfg.liveAfter) { this.mode = 'live'; st.liveRun = 0; const cont = cfg.liveStake === 'continue'; if (!cont) { st.step = 0; st.rs = S.freshRide(); } const virtual = cfg.accountSwitch === 'demo-paper'; this.log('SWITCHING TO ' + (virtual ? 'PAPER LIVE' : 'LIVE') + ' after ' + st.demoRun + ' demo losses in a row. The next trade ' + (virtual ? 'is virtual (no real money), ' : 'uses REAL money, ') + (cont ? 'continuing demo step ' + st.step : 'starting at the base stake') + '.', 'warn'); st.demoRun = 0; this.n({ type: 'mode', mode: 'live', paper: virtual, liveId: !virtual && this.live.account && this.live.account.loginid, after: cfg.liveAfter }); }
+      } else if (won) { st.liveRun = 0; st.liveStreak = 0; if (!this.manualLive) { this.mode = 'demo'; st.demoRun = 0; this.log((o.paper ? 'Paper Live' : 'Live') + ' win - back to DEMO.', 'ok'); this.n({ type: 'mode', mode: 'demo' }); } }
+      else {
+        // liveRun counts towards going back to Demo; liveStreak counts towards stopping and survives that switch (only a Live win resets it).
+        st.liveRun++; st.liveStreak = (st.liveStreak || 0) + 1;
+        if (cfg.liveMax > 0 && st.liveStreak >= cfg.liveMax) { this.mode = 'demo'; this.manualLive = false; st.liveRun = 0; this.n({ type: 'mode', mode: 'demo' }); return this.stop('max live losses in a row (' + cfg.liveMax + '), live P/L ' + st.pnlLive.toFixed(2)); }
+        if (cfg.liveBack > 0 && st.liveRun >= cfg.liveBack) { this.mode = 'demo'; this.manualLive = false; st.liveRun = 0; st.demoRun = 0; this.log('SWITCHING TO DEMO after ' + cfg.liveBack + ' ' + (o.paper ? 'Paper Live' : 'Live') + ' losses in a row.', 'warn'); this.n({ type: 'mode', mode: 'demo', after: cfg.liveBack, cycle: true }); }
+      }
       this.stepAfterResult(won);
       const L = cfg.limits, lp = m === 'live' ? st.pnlLive : st.pnlDemo;
       if (L.takeProfit > 0 && lp >= L.takeProfit) return this.stop('take-profit reached (' + (m === 'live' ? 'live ' : '') + lp.toFixed(2) + ')');

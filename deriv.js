@@ -8,15 +8,16 @@
       this.staleMs = opts.staleMs || 60000; this.watchMs = opts.watchMs || 10000;
       this.retryTimer = null; this.retry = 0; this.pinger = null; this.watch = null;
       // Serialize order requests and back off after broker rate-limit responses.
-      this.orderQueue = Promise.resolve(); this.lastOrderAt = 0; this.orderCooldownUntil = 0; this.rateLimitCount = 0; this.orderSpacingMs = 1500;
+      this.orderQueue = Promise.resolve(); this.lastOrderAt = 0; this.orderCooldownUntil = 0; this.rateLimitCount = 0; this.orderSpacingMs = 250; this.lastLimitAt = 0;
       // Request governor: remembers when each request left, learns the broker's real per-minute allowance the first time it is hit,
       // then WAITS for room instead of sending a request that would be rejected (and instead of a long trading pause).
-      this.reqLog = []; this.budgetWindowMs = 60000; this.learnedBudget = null; this.budgetWaits = 0;
+      this.reqLog = []; this.budgetWindowMs = 60000; this.learnedBudget = null; this.budgetWaits = 0; this.budgetRecoverMs = 90000;
     }
     pruneReqLog() { const now = Date.now(); while (this.reqLog.length && now - this.reqLog[0] > this.budgetWindowMs) this.reqLog.shift(); return this.reqLog.length; }
     // Wait until `need` more requests fit inside the learned allowance. No-op until the broker has told us its limit once.
     async waitForBudget(need) {
       if (!this.learnedBudget) return;
+      if (Date.now() - this.lastLimitAt > this.budgetRecoverMs) { this.learnedBudget = Math.min(360, this.learnedBudget + Math.max(2, Math.round(this.learnedBudget * 0.08))); this.lastLimitAt = Date.now(); }
       for (let guard = 0; guard < 400; guard++) {
         const used = this.pruneReqLog();
         if (!used || used + need <= this.learnedBudget) return;
@@ -29,7 +30,7 @@
     noteRateLimit(e) {
       const used = this.pruneReqLog();
       this.learnedBudget = Math.max(8, Math.min(this.learnedBudget || 1e9, used - 4));
-      this.rateLimitCount = Math.min(4, this.rateLimitCount + 1);
+      this.rateLimitCount = Math.min(4, this.rateLimitCount + 1); this.lastLimitAt = Date.now();
       const delay = Math.min(8000, 2000 * Math.pow(2, this.rateLimitCount - 1));
       this.orderCooldownUntil = Date.now() + delay; if (e) e.orderCooldownMs = delay;
     }
@@ -131,6 +132,7 @@
     isRateLimitError(e) { const code = String(e && e.code || '').toLowerCase(), msg = String(e && e.message || '').toLowerCase(); return code.includes('rate') || msg.includes('rate limit') || msg.includes('too many requests') || msg.includes('request limit'); }
     send(obj, timeout = 15000) {
       if (this.isOrderRequest(obj)) {
+        const tq = Date.now();
         const run = async () => {
           const wait = Math.max(0, this.orderSpacingMs - (Date.now() - this.lastOrderAt));
           if (wait) await new Promise(r => setTimeout(r, wait));
@@ -139,8 +141,8 @@
             const left = Math.ceil((this.orderCooldownUntil - Date.now()) / 1000);
             throw Object.assign(new Error('Deriv order rate-limit cooldown: retrying after ' + left + 's; no duplicate order was sent.'), { code: 'RateLimitCooldown' });
           }
-          this.lastOrderAt = Date.now();
-          try { const result = await this._sendNow(obj, timeout); this.rateLimitCount = 0; return result; }
+          this.lastOrderAt = Date.now(); const queueMs = this.lastOrderAt - tq;
+          try { const result = await this._sendNow(obj, timeout); this.rateLimitCount = 0; if (result && typeof result === 'object') { try { Object.defineProperty(result, '_timing', { value: { queueMs, networkMs: Date.now() - this.lastOrderAt }, enumerable: false }); } catch (_) {} } return result; }
           catch (e) {
             if (this.isRateLimitError(e)) this.noteRateLimit(e);
             throw e;
