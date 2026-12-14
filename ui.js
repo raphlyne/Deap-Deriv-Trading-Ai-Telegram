@@ -6,7 +6,7 @@
   const THEMES = [['lime', '#b6f23c', '#19d38a'], ['ocean', '#22d3ee', '#0ea5e9'], ['gold', '#f5c542', '#ff9f1c'], ['graphite', '#e8eaee', '#8b93a1'], ['ios', '#0a84ff', '#5e5ce6'], ['aurora', '#7c5cff', '#22d3ee'], ['neon', '#ff2bd6', '#00f0ff'], ['matrix', '#00ff6a', '#00b34a'], ['sunset', '#ff7a45', '#ff3d81'], ['frost', '#0a6cff', '#e8eef8']];
   let client = null, liveClient = null, liveBalance = null, bot = null, candles = [], lastSig = null, marks = [], balance = null, isReal = false, tg = { on: false }, combinedPnl = 0, pairState = { total: 0, windowCount: 1, runningCount: 0, show: false };
   const FIELDS = ['eotrig', 'entrydelay', 'trigdigits', 'steploss', 'patdirect', 'patcounter', 'livestake', 'liveafter', 'livemax', 'liveback', 'cyclelivelosses', 'cycledemowins', 'cycledemolosses', 'switchmode', 'liveacct', 'ttype', 'tside', 'followtiming', 'followticks', 'fcconf', 'dualmode', 'eamethod', 'eastake', 'eamax', 'eaparoli', 'eamult', 'eamaxaction', 'easteps', 'eaboost', 'eamaxboost', 'eaentry', 'eaarm', 'ebmethod', 'ebstake', 'ebmax', 'ebparoli', 'ebmult', 'ebmaxaction', 'ebsteps', 'ebboost', 'ebmaxboost', 'ebentry', 'ebarm', 'dhigh', 'dlow', 'dover', 'dunder', 'dtouch', 'dnotouch', 'dup', 'ddown', 'dtup', 'dtdown', 'digit', 'digitmode', 'growth', 'accutp', 'accumax', 'pricebarrier', 'aiconfidence', 'eo-lookback', 'eo-validation', 'eo-minaccuracy', 'eo-minconfidence', 'strikebarrier', 'multiplier', 'multtp', 'multsl', 'appid', 'acctid', 'endpoint', 'proxyurl', 'symbol', 'gran', 'stake', 'duration', 'dunit', 'minpay', 'combine', 'fast', 'slow', 'rsilen', 'rsilow', 'rsihigh', 'flatpct', 'rmethod', 'rparoliseq', 'rmartmode', 'rmult', 'rsteps', 'rmax', 'rmaxaction', 'rmanual1', 'rmanual2', 'rmanual3', 'rmanual4', 'rmanual5', 'rmanual6', 'rmanual7', 'rmanual8', 'rmanual9', 'rmanual10', 'rmanual11', 'rmanual12', 'rboost', 'rmaxboost', 'rentry', 'rarm', 'rminagree', 'crossdirn', 'tp', 'sl', 'maxt', 'cdn', 'cds', 'tgchat'];
-  const CHECKS = ['eocountwin', 'trigon', 'stepsw', 'flat', 'counter', 'tgon', 'tgpaper', 'tglive', 'tgdemo', 'tgsession', 'remember', 'rpayout', 'crossdir', 'eapayout', 'ebpayout'];
+  const CHECKS = ['digcountwin', 'eocountwin', 'trigon', 'stepsw', 'flat', 'counter', 'tgon', 'tgpaper', 'tglive', 'tgdemo', 'tgsession', 'remember', 'rpayout', 'crossdir', 'eapayout', 'ebpayout'];
 
   function log(t, kind) { const d = document.createElement('div'); d.className = kind || ''; d.innerHTML = '<time>' + new Date().toLocaleTimeString() + '</time>'; d.appendChild(document.createTextNode(t)); const L = $('log'); L.appendChild(d); while (L.children.length > 400) L.removeChild(L.firstChild); L.scrollTop = L.scrollHeight; }
   const num = id => parseFloat($(id).value) || 0;
@@ -20,7 +20,7 @@
       legRecovery: { a: legRec('ea'), b: legRec('eb') },
       recovery: { method: $('rmethod').value, paroliSeq: parseSeq($('rparoliseq').value).filter(n => n > 0), martingaleMode: $('rmartmode').value, manualSeq: Array.from({length:12}, (_,i) => $('rmanual'+(i+1)).value.trim()).reduce((a,v) => { if (a.stopped || !v) { a.stopped = true; return a; } const n = Number(v); if (Number.isFinite(n) && n >= 0.35) a.values.push(Math.round(n*100)/100); else a.stopped = true; return a; }, {values:[],stopped:false}).values, stake: Math.max(0.35, num('stake')), multiplier: Math.max(1, num('rmult')), maxSteps: Math.max(1, Math.round(num('rsteps'))), maxStepsAction: $('rmaxaction').value, maxStake: num('rmax'), boost: Math.max(0, num('rboost')), maxBoost: Math.max(0, Math.round(num('rmaxboost'))), entry: $('rentry').value, armAfter: Math.max(1, Math.round(num('rarm'))), minAgree: Math.max(1, Math.round(num('rminagree'))), payoutSize: $('rpayout').checked, crossWindowDirection: $('crossdir').checked, crossWindowTrades: Math.max(1, Math.min(100, Math.round(num('crossdirn') || 1))) },
       entryDelay: num('entrydelay'),
-      eoTrigger: $('eotrig').value, countWinDigit: $('eocountwin').checked,
+      eoTrigger: $('eotrig').value, countWinDigit: $('ttype').value === 'evenodd' ? $('eocountwin').checked : $('digcountwin').checked,
       triggerDigits: $('trigon').checked ? triggerDigits() : [],
       limits: { takeProfit: num('tp'), stopLoss: num('sl'), maxTrades: Math.round(num('maxt')), cooldownAfter: Math.round(num('cdn')), cooldownSec: Math.max(1, num('cds')) }
     };
@@ -98,6 +98,7 @@
   function renderTriggers() {
     const box = $('trigchips'); if (!box || !box.appendChild || !document.createElement) return;
     if ($('eowrap')) $('eowrap').style.display = $('ttype').value === 'evenodd' ? '' : 'none';
+    if ($('digwinwrap')) $('digwinwrap').style.display = ['overunder', 'matchdiff'].includes($('ttype').value) ? '' : 'none';
     $('trigwrap').style.display = $('ttype').value === 'overunder' ? '' : 'none';
     const on = triggerDigits(); box.textContent = ''; box.style.display = $('trigon').checked ? '' : 'none';
     triggerRange().forEach(n => {

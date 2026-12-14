@@ -368,6 +368,8 @@
       // continuation is intentional and must not wait for another tick.
       if (cfg.tradeType === 'accu') { const seq = this.tickSeq || 0; if (this.usedAccuSeq === seq && !expiryReentry) return; this.usedAccuSeq = seq; }
       if (cfg.tradeType === 'dual') { this.tradePair(cfg.dualMode === 'eo' ? this.legStakes() : this.stakeFor({ parts: {} })); return; }
+      // Over/Under and Match/Differ with "start counting on the winning digit" off: ignore the digit that just won and wait for a new one.
+      if ((cfg.tradeType === 'overunder' || cfg.tradeType === 'matchdiff') && cfg.countWinDigit === false) { const last = this.ticks[this.ticks.length - 1]; if (this.wonTick && last && last.t <= this.wonTick) return; }
       let plan = null, sig = { parts: {} };
       const altWas = this.altFlip, flip09Was = this.digit09Flip;
       if (cfg.tradeType === 'evenodd' && cfg.side === 'ai') {
