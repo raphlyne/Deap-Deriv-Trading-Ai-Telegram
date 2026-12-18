@@ -1,6 +1,6 @@
-# Deap Ai Telegram Mini App — v2.6.20
+# Deap Ai Telegram Mini App — v2.6.42
 
-This folder is the static HTTPS website build of Deap Ai Deriv Bot v2.6.20, prepared for Telegram Mini Apps. It is built from the desktop project's `app/` files using its existing mobile build process, so it includes the current app scripts and styles rather than the older prebuilt mobile copy.
+This folder is the static HTTPS website build of Deap Ai Deriv Bot v2.6.42, prepared for Telegram Mini Apps. It is built from the desktop project's `app/` files using its existing mobile build process, so it includes the current app scripts and styles rather than the older prebuilt mobile copy.
 
 ## Publish it with GitHub Pages
 

@@ -11,6 +11,9 @@
   const sigMode = c => (c.tradeType || 'risefall') === 'risefall' && !forecastMode(c) && (c.durationUnit !== 't' || c.side === 'signal');
   // Follow tick direction = Rise/Fall with a tick expiry that copies the direction of every tick (up -> RISE, down -> FALL; optional counter = the opposite).
   const STEPS = ['stpRNG', 'stpRNG2', 'stpRNG3', 'stpRNG4', 'stpRNG5'], STEP_NAMES = { stpRNG: 'Step Index 100', stpRNG2: 'Step Index 200', stpRNG3: 'Step Index 300', stpRNG4: 'Step Index 400', stpRNG5: 'Step Index 500' }, isSteps = s => STEPS.includes(s);
+  // Own candles: Deriv has no candles under 60 s, so for 5/10/15/30 s the bot builds them itself from the tick stream.
+  const MKT_NAMES = {};
+  const ownGran = c => sigMode(c) && +c.granularity > 0 && +c.granularity < 60;
   const followTick = c => (c.tradeType || 'risefall') === 'risefall' && c.durationUnit === 't' && c.side === 'tick';
   const isRateLimit = e => { const code = String(e && e.code || '').toLowerCase(), msg = String(e && e.message || '').toLowerCase(); return code.includes('rate') || msg.includes('rate limit') || msg.includes('too many requests') || msg.includes('request limit'); };
   class Bot {
@@ -20,7 +23,7 @@
       this.c.handle('ohlc', m => this.onOhlc(m.ohlc)); this.c.handle('tick', m => this.onTick(m.tick)); this.sinceClose = 0; this.altFlip = false; this.ticks = []; this.lastTickUiAt = 0; this.fastUi = false; this.watching = false; this.watchQ = Promise.resolve(); this.pip = 2; this.live = null; this.mode = 'demo'; this.c.handle('proposal_open_contract', m => this.onContract(m.proposal_open_contract, m.subscription && m.subscription.id));
     }
     setPeerDirection(direction) { if (!['CALL', 'PUT'].includes(direction)) return; this.peerDirection = direction; if (this.running && !this.open && !this.busy && !tickDriven(this.cfg || {})) this.next(); }
-    freshStats() { return { trades: 0, wins: 0, losses: 0, pnl: 0, pnlDemo: 0, pnlLive: 0, pnlPaper: 0, demoRun: 0, demoLossRun: 0, liveRun: 0, lossRun: 0, lossRunAmt: 0, maxLossRun: 0, maxLossRunAmt: 0, winRun: 0, maxWinRun: 0, streak: 0, step: 0, rs: S.freshRide(), recoveryLive: { step: 0, rs: S.freshRide() }, recoveryDemo: { step: 0, rs: S.freshRide() }, legRec: { all: this.freshLegRec(), live: this.freshLegRec(), demo: this.freshLegRec() }, cooldownUntil: 0, peak: 0 }; }
+    freshStats() { return { trades: 0, wins: 0, losses: 0, pnl: 0, pnlDemo: 0, highStake: 0, pnlLive: 0, pnlPaper: 0, demoRun: 0, demoLossRun: 0, liveRun: 0, lossRun: 0, lossRunAmt: 0, maxLossRun: 0, maxLossRunAmt: 0, winRun: 0, maxWinRun: 0, streak: 0, step: 0, rs: S.freshRide(), recoveryLive: { step: 0, rs: S.freshRide() }, recoveryDemo: { step: 0, rs: S.freshRide() }, legRec: { all: this.freshLegRec(), live: this.freshLegRec(), demo: this.freshLegRec() }, cooldownUntil: 0, peak: 0 }; }
     // Even + Odd pair: each leg (a = EVEN, b = ODD) has its own recovery state (step for Martingale/Fibonacci/Paroli, rs for Win-Ride).
     freshLegRec() { return { a: { step: 0, rs: S.freshRide() }, b: { step: 0, rs: S.freshRide() } }; }
     legRecKey(mode) { return this.cfg && this.cfg.accountSwitch === 'live-demo-cycle' ? (mode || this.mode) : 'all'; }
@@ -104,7 +107,7 @@
       this.usedSeq = -1; this.usedAccuSeq = -1; this.followState = null; this.followSeq = -1; this.patPos = 0; this.crossDirRemaining = 0; this.crossDirectionWaitLogged = false; this.lastTradePlan = null; this.lastTradeSignal = null; this.pendingCandleClose = false;
       if (this.running) return; await this.watchQ.catch(() => {});
       const prev = this.cfg, reuse = !this.sym && this.watching && prev && prev.symbol === cfg.symbol && sigMode(prev) === sigMode(cfg) && (!sigMode(cfg) || prev.granularity === cfg.granularity);
-      this.cfg = cfg; this.running = true; this.paused = false; this.wonTick = 0; this.sym = null; this.switching = false; this.stepLossRun = 0; this.stepTried = new Set(); this.sinceClose = 0; this.altFlip = false; this.digit09Flip = false; if (cfg.accountSwitch === 'live-demo-cycle') { this.manualLive = false; } this.mode = cfg.accountSwitch === 'live-demo-cycle' ? 'live' : (this.manualLive && this.live ? 'live' : 'demo'); if (this.mode === 'demo') this.manualLive = false; clearInterval(this.wd); this.wd = setInterval(() => this.watch(), 1000); if (this.wd && this.wd.unref) this.wd.unref(); this.stats = this.freshStats(); this.syncRecoveryDisplay();
+      this.cfg = cfg; this.running = true; this.paused = false; this.wonTick = 0; this.lossTick = 0; this.seqPos = 0; this.mdPos = 0; this.digRun = null; this.pickedAt = 0; this.sym = null; this.switching = false; this.stepLossRun = 0; this.stepTried = new Set(); this.sinceClose = 0; this.altFlip = false; this.digit09Flip = false; if (cfg.accountSwitch === 'live-demo-cycle') { this.manualLive = false; } this.mode = cfg.accountSwitch === 'live-demo-cycle' ? 'live' : (this.manualLive && this.live ? 'live' : 'demo'); if (this.mode === 'demo') this.manualLive = false; clearInterval(this.wd); this.wd = setInterval(() => this.watch(), 1000); if (this.wd && this.wd.unref) this.wd.unref(); this.stats = this.freshStats(); this.syncRecoveryDisplay();
       if (!reuse) { // streams are already live (watching) when the market did not change - no waiting
         await this.unsub(); this.candles = []; this.cur = null; this.ticks = [];
         try { await this.subscribe(); } catch (e) { this.running = false; this.watching = false; throw e; }
@@ -153,7 +156,7 @@
     async subscribe() {
       const tickMode = tickDriven(this.cfg);
       const sm = sigMode(this.cfg);
-      if (sm) { // candles are only needed when Rise/Fall follows signals
+      if (sm && !ownGran(this.cfg)) { // candles are only needed when Rise/Fall follows signals
         const g = this.cfg.granularity;
         const r = await this.c.send({ ticks_history: this.cfg.symbol, adjust_start_time: 1, count: 120, end: 'latest', style: 'candles', granularity: g, subscribe: 1 });
         this.candles = (r.candles || []).map(k => ({ t: k.epoch, open: +k.open, high: +k.high, low: +k.low, close: +k.close }));
@@ -162,6 +165,7 @@
       }
       try { const h = await this.c.send({ ticks_history: this.cfg.symbol, count: 2000, end: 'latest', style: 'ticks' }); if (h.history && h.history.prices) { this.ticks = h.history.prices.map((q, i) => ({ t: h.history.times[i], q: +q })); if (h.pip_size != null) this.pip = +h.pip_size; } } catch (_) {}
       try { const t = await this.c.send({ ticks: this.cfg.symbol, subscribe: 1 }); if (t.subscription) this.tickSubId = t.subscription.id; } catch (e) { if (tickMode) throw e; }
+      if (sm && ownGran(this.cfg)) this.rebuildOwn(this.ticks);
       this.n({ type: 'ticks', ticks: this.ticks, pip: this.pip });
       if (sm) this.n({ type: 'candles', candles: this.candles.concat(this.cur ? [this.cur] : []) });
     }
@@ -200,6 +204,26 @@
       } else if (won) { this.switchStep(home, 'won on ' + STEP_NAMES[cur] + ' - back to your market'); this.stepLossRun = 0; this.stepTried = new Set(); }
       else { this.stepTried.add(cur); let to = this.pickMarket(this.stepTried); if (!to) { this.stepTried = new Set([cur]); to = this.pickMarket(this.stepTried); } if (to) this.switchStep(to, 'lost on ' + STEP_NAMES[cur]); }
     }
+    // Matches/Differs: every recovery stake goes to the next market in the list you chose; when recovery is over the bot returns to your own market.
+    mdSwitchOn() { const c = this.cfg; return !!(c && c.tradeType === 'matchdiff' && c.mdSwitch && Array.isArray(c.mdMarkets) && c.mdMarkets.length && c.recovery && c.recovery.method !== 'none'); }
+    mdNext() { const cur = this.activeSym(), list = [...new Set(this.cfg.mdMarkets)].filter(s => s !== cur); if (!list.length) return null; return list[(this.mdPos++) % list.length]; }
+    recoverySwitch() {
+      if (!this.running || !this.mdSwitchOn()) return; const rc = this.cfg.recovery, next = this.stakeFor({ parts: {} }), recovering = next > (+rc.stake || 0) + 1e-9;
+      if (recovering) { const to = this.mdNext(); if (to) this.mdGoto(to, 'next recovery stake'); }
+      else if (this.sym) this.mdGoto(this.cfg.symbol, 'recovery finished - back to your market');
+    }
+    async mdGoto(sym, why) {
+      if (!sym || this.mdMoving || sym === this.activeSym()) return; this.mdMoving = true; const from = this.activeSym(), home = this.cfg.symbol;
+      try {
+        if (this.mdSub) { this.c.send({ forget: this.mdSub }).catch(() => {}); this.mdSub = null; }
+        if (sym !== home) { const t = await this.c.send({ ticks: sym, subscribe: 1 }); if (t.subscription) this.mdSub = t.subscription.id; }
+        const h = await this.c.send({ ticks_history: sym, count: 600, end: 'latest', style: 'ticks' }), hist = h.history && h.history.prices ? h.history.prices.map((q, i) => ({ t: h.history.times[i], q: +q })) : [];
+        this.sym = sym === home ? null : sym; this.ticks = hist; if (h.pip_size != null) this.pip = +h.pip_size; this.tickSeq = (this.tickSeq || 0) + 1; this.usedSeq = this.tickSeq; this.usedAccuSeq = this.tickSeq;
+        this.log('MARKET SWITCH: ' + (MKT_NAMES[from] || from) + ' → ' + (MKT_NAMES[sym] || sym) + ' (' + why + ')', 'warn');
+        this.n({ type: 'market', symbol: sym, home, from, why, name: (this.cfg.mdNames && this.cfg.mdNames[sym]) || sym }); this.n({ type: 'ticks', ticks: this.ticks, pip: this.pip });
+      } catch (e) { this.log('Market switch failed (' + sym + '): ' + e.message + '. Staying on ' + this.activeSym() + '.', 'warn'); }
+      finally { this.mdMoving = false; }
+    }
     switchStep(sym, why) {
       if (!sym || sym === this.activeSym()) return; const from = this.activeSym(), home = this.cfg.symbol; this.sym = sym === home ? null : sym;
       this.ticks = (this.buf[sym] || []).slice(); this.tickSeq = (this.tickSeq || 0) + 1; this.usedSeq = this.tickSeq; this.usedAccuSeq = this.tickSeq; if (this.pips[sym] != null) this.pip = this.pips[sym]; // wait for a fresh tick of the new market
@@ -207,10 +231,25 @@
       this.n({ type: 'market', symbol: sym, home, from, why, name: STEP_NAMES[sym] || sym }); this.n({ type: 'ticks', ticks: this.ticks, pip: this.pip });
       if (sigMode(this.cfg)) this.loadCandlesFor(sym);
     }
+    // Build candles of the chosen length (seconds) from a tick list. The last one is still forming.
+    rebuildOwn(ticks) {
+      const g = +this.cfg.granularity, out = []; let k = null;
+      for (const x of ticks) { const t = Math.floor((x.t || 0) / g) * g; if (k && k.t === t) { if (x.q > k.high) k.high = x.q; if (x.q < k.low) k.low = x.q; k.close = x.q; } else { k = { t, open: x.q, high: x.q, low: x.q, close: x.q }; out.push(k); } }
+      this.cur = out.pop() || null; this.candles = out.slice(-300);
+    }
+    // One tick of the own candle builder. A candle closes on the first tick of the next one, and the order is sent right then.
+    feedOwn(epoch, q) {
+      const c = this.cfg; if (!c || !ownGran(c) || this.switching) return;
+      const g = +c.granularity, t = Math.floor(epoch / g) * g, k = this.cur;
+      if (!k) { this.cur = { t, open: q, high: q, low: q, close: q }; return; }
+      if (t > k.t) { this.candles.push(k); if (this.candles.length > 300) this.candles.shift(); this.cur = { t, open: q, high: q, low: q, close: q }; if (this.running && !tickDriven(c)) this.onClose(); this.n({ type: 'candles', candles: this.candles.concat([this.cur]) }); }
+      else if (t === k.t) { if (q > k.high) k.high = q; if (q < k.low) k.low = q; k.close = q; this.n({ type: 'tick', candle: k }); }
+    }
     async loadCandlesFor(sym) { // candle signals need that market's candles: no trade is placed until they are loaded (about a second)
       this.switching = true;
       try {
         if (this.subId) await this.c.send({ forget: this.subId }).catch(() => {}); this.subId = null; this.candles = []; this.cur = null;
+        if (ownGran(this.cfg)) { const h = await this.c.send({ ticks_history: sym, count: 2000, end: 'latest', style: 'ticks' }); if (h.history && h.history.prices) this.rebuildOwn(h.history.prices.map((q, i) => ({ t: h.history.times[i], q: +q }))); this.n({ type: 'candles', candles: this.candles.concat(this.cur ? [this.cur] : []) }); return; }
         const r = await this.c.send({ ticks_history: sym, adjust_start_time: 1, count: 120, end: 'latest', style: 'candles', granularity: this.cfg.granularity, subscribe: 1 });
         this.candles = (r.candles || []).map(k => ({ t: k.epoch, open: +k.open, high: +k.high, low: +k.low, close: +k.close })); this.cur = this.candles.pop() || null; if (r.subscription) this.subId = r.subscription.id;
         this.n({ type: 'candles', candles: this.candles.concat(this.cur ? [this.cur] : []) });
@@ -218,6 +257,7 @@
       finally { this.switching = false; }
     }
     async stop(reason) {
+      if (this.mdSub || this.sym) { const h = this.cfg && this.cfg.symbol; if (this.mdSub) { this.c.send({ forget: this.mdSub }).catch(() => {}); this.mdSub = null; } if (this.sym && !this.scanOn && h) { this.sym = null; this.mdMoving = false; this.c.send({ ticks_history: h, count: 600, end: 'latest', style: 'ticks' }).then(r => { if (r.history && r.history.prices) { this.ticks = r.history.prices.map((q, i) => ({ t: r.history.times[i], q: +q })); this.n({ type: 'market', symbol: h, home: h, why: 'stopped', name: h }); this.n({ type: 'ticks', ticks: this.ticks, pip: this.pip }); } }).catch(() => {}); } }
       if (!this.running) return; this.running = false; this.paused = false; this.disarm(); clearInterval(this.pingTimer); clearInterval(this.wd); // market streams stay on (watching)
       if (this.scanOn) this.stopScan(true); // back to your own market, scan streams off
       this.log('Bot stopped' + (reason ? ': ' + reason : '') + '.', reason ? 'warn' : 'info'); this.emitStats(); this.n({ type: 'stopped', reason });
@@ -252,6 +292,8 @@
       if (this.scanOn && tsym && isSteps(tsym) && isFinite(+t.quote)) { this.bufPush(tsym, t); const nw = Date.now(); if (nw - (this.lastScanUi || 0) > 1000) { this.lastScanUi = nw; this.n({ type: 'scan', scores: this.scanScores(), active: this.activeSym(), home: this.cfg.symbol }); } }
       if (!(this.running || this.watching) || !t || (tsym && tsym !== this.activeSym())) return;
       const q = +t.quote, okQ = isFinite(q); if (okQ) { this.ticks.push({ t: t.epoch, q }); this.tickSeq = (this.tickSeq || 0) + 1; if (this.ticks.length > 2048) this.ticks.splice(0, 256); if (t.pip_size != null) this.pip = +t.pip_size; if (this.open) { this.open.tickN = (this.open.tickN || 0) + 1; if (this.open.dir === 'ACCU') this.open.ticks = Math.max(this.open.ticks || 0, this.open.tickN); if (this.open.dir === 'ACCU' && this.cfg.accuMax > 0 && this.open.tickN >= this.cfg.accuMax) this.requestAccumulatorExit('maximum ' + this.cfg.accuMax + ' ticks reached'); } }
+      if (okQ) this.feedOwn(t.epoch, q);
+      if (okQ) { const ds = q.toFixed(this.pip), dg = +ds[ds.length - 1], r = this.digRun; if (r && r.d === dg) { r.n++; if (r.n >= 2) this.n({ type: 'digit-repeat', digit: dg, count: r.n, run: r.id, time: Date.now() }); } else this.digRun = { d: dg, n: 1, id: (r ? r.id : 0) + 1 }; }
       if (okQ && isFinite(+t.epoch)) { this.lags = (this.lags || []).concat(Date.now() - t.epoch * 1000).slice(-30); }
       if (okQ) { this.lastTickAt = Date.now(); this.fastSettle(); }
       if (this.running && tickDriven(this.cfg)) this.next(); // decide and SEND the order first - screen updates come after
@@ -303,21 +345,44 @@
       this.entryInfo = { sec, gap: 1, offset: Math.round(this.serverNow() - sec * 1000) };
     }
     // Over/Under filter: trade only when the last digit is one you picked. Nothing picked = no filter.
-    overUnderAllows() { const list = this.cfg.triggerDigits || []; return !list.length || list.includes(this.lastDigit()); }
+    overUnderAllows() { const c = this.cfg, list = c.side === 'custom' ? [] : c.triggerDigits || []; return !list.length || list.includes(this.lastDigit()); }
     // Even/Odd filter: trade only when the last digit has the chosen parity. Unless "count the winning digit" is on,
     // the digit that just won a trade is ignored and a newer one is needed.
     evenOddAllows() {
       const c = this.cfg, want = c.eoTrigger; if (want !== 'even' && want !== 'odd') return true;
       const last = this.ticks[this.ticks.length - 1], d = this.lastDigit(); if (!last || d == null) return false;
       if (!c.countWinDigit && this.wonTick && last.t <= this.wonTick) return false;
+      if (c.lossPauseOn && this.lossTick && last.t <= this.lossTick) return false;
       return d % 2 === (want === 'even' ? 0 : 1);
     }
     digitWon(type, barrier, d) {
       return { DIGITEVEN: d % 2 === 0, DIGITODD: d % 2 === 1, DIGITOVER: d > +barrier, DIGITUNDER: d < +barrier, DIGITMATCH: d === +barrier, DIGITDIFF: d !== +barrier }[type];
     }
     // The deciding tick of a 1-tick digit contract is the first tick after its start time.
+    // Rise/Fall (ticks): entry = first tick after the buy, exit = `gap` ticks later; Rise wins if exit > entry, Fall if exit < entry, equal loses.
+    fastSettleRF(o) {
+      const T = this.ticks, e = T.findIndex(x => x.t > o.startEpoch); if (e < 0) return; const x = T[e + o.rf]; if (!x) return;
+      const en = T[e].q, ex = +x.q, won = o.dir === 'CALL' ? ex > en : ex < en;
+      o.profit = Math.round((won ? o.payout - o.buyPrice : -o.buyPrice) * 100) / 100; o.done = true; o.subId = null; o.entry = en;
+      this.verifyResult(o, o.id, o.profit);
+      this.log('Exit tick ' + ex + ' vs entry ' + en + ' (fast result, checking with Deriv).', 'info');
+      this.settle({ profit: o.profit, contract_id: o.id, entry_spot: en, exit_spot: ex, exit_tick_time: x.t });
+    }
+    oneSecTicks() { const t = this.ticks.slice(-11); if (t.length < 4) return false; const g = t.slice(1).map((x, i) => x.t - t[i].t).sort((a, c) => a - c); return g[Math.floor(g.length / 2)] === 1; }
+    rfUnitOk(cfg) { return cfg.durationUnit === 't' || (cfg.durationUnit === 's' && this.oneSecTicks()); }
+    // Learn the rule from Deriv's own answers: the entry tick must be the first tick after the buy, and we count how many ticks later the exit was. Two identical results in a row switch the fast result on.
+    calibrateRF(o, c) {
+      const cfg = this.cfg; if (!cfg || cfg.tradeType !== 'risefall' || !this.rfUnitOk(cfg) || !['CALL', 'PUT'].includes(o.dir) || !(o.buyStart > 0)) return;
+      const en = +c.entry_tick_time, ex = +c.exit_tick_time; if (!(en > 0 && ex > 0)) return;
+      const T = this.ticks, ei = T.findIndex(x => x.t === en), xi = T.findIndex(x => x.t === ex), fi = T.findIndex(x => x.t > o.buyStart);
+      if (ei < 0 || xi < 0 || ei !== fi) { this.rfCal = null; return; }
+      const gap = xi - ei, n = +cfg.duration, unit = cfg.durationUnit; if (gap < 1 || gap > 20) { this.rfCal = null; return; }
+      const p = this.rfCal; this.rfCal = p && p.n === n && p.unit === unit && p.gap === gap ? { n, unit, gap, seen: p.seen + 1 } : { n, unit, gap, seen: 1 };
+      if (this.rfCal.seen === 2) this.log('Rise/Fall: Deriv\'s rule learned (exit is ' + gap + ' tick' + (gap === 1 ? '' : 's') + ' after the entry tick). Results now come from the ticks, so the next trade opens right at the exit tick.', 'info');
+    }
     fastSettle() {
       const o = this.open; if (!o || !o.fast) return;
+      if (o.rf) return this.fastSettleRF(o);
       const tick = this.ticks.find(x => x.t > o.startEpoch); if (!tick) return;
       const s = (+tick.q).toFixed(this.pip), d = +s[s.length - 1], legs = o.pair ? o.legs : [o];
       if (legs.some(x => this.digitWon(o.pair ? x.type : o.dir, x.barrier, d) === undefined)) return;
@@ -355,10 +420,11 @@
       if (Math.abs(diff) < 0.02) { this.log('Deriv confirmed the result ' + (Date.now() - chk.since) + ' ms after the digit.', 'info'); return true; }
       const st = this.stats, pk = o.mode === 'live' ? 'pnlLive' : 'pnlDemo'; st.pnl = Math.round((st.pnl + diff) * 100) / 100; st[pk] = Math.round((st[pk] + diff) * 100) / 100;
       this.log('Deriv result differs from the fast result on contract ' + c.contract_id + ' (Deriv: ' + (+c.profit).toFixed(2) + '). Totals corrected; win/loss counts and recovery step may be wrong.', 'err');
-      this.emitStats(); this.stop('fast result did not match Deriv'); return true;
+      this.rfCal = null; this.emitStats(); this.stop('fast result did not match Deriv'); return true;
     }
     // Tick-driven types: start the next trade right now (no waiting for a tick, no gap).
     next(options) {
+      if (this.mdMoving) return; // a market change for the recovery stake is in progress
       const expiryReentry = !!(options && options.expiryReentry);
       if (!this.running || this.paused || !this.cfg || !tickDriven(this.cfg) || this.open || this.busy || this.switching || Date.now() < this.stats.cooldownUntil) return;
       const cfg = this.cfg;
@@ -367,11 +433,14 @@
       // Normal accumulator entries are limited to one per market tick. An expiry-triggered
       // continuation is intentional and must not wait for another tick.
       if (cfg.tradeType === 'accu') { const seq = this.tickSeq || 0; if (this.usedAccuSeq === seq && !expiryReentry) return; this.usedAccuSeq = seq; }
+      // Stop counting on the last lost digit: after a loss, digit trades pause for the chosen seconds.
+      if (['evenodd', 'overunder', 'matchdiff'].includes(cfg.tradeType) && cfg.lossPauseOn && this.lossTick) { const lt = this.ticks[this.ticks.length - 1]; if (lt && lt.t <= this.lossTick) return; }
       if (cfg.tradeType === 'dual') { this.tradePair(cfg.dualMode === 'eo' ? this.legStakes() : this.stakeFor({ parts: {} })); return; }
       // Over/Under and Match/Differ with "start counting on the winning digit" off: ignore the digit that just won and wait for a new one.
       if ((cfg.tradeType === 'overunder' || cfg.tradeType === 'matchdiff') && cfg.countWinDigit === false) { const last = this.ticks[this.ticks.length - 1]; if (this.wonTick && last && last.t <= this.wonTick) return; }
       let plan = null, sig = { parts: {} };
-      const altWas = this.altFlip, flip09Was = this.digit09Flip;
+      this.entryTick = this.ticks.length ? this.ticks[this.ticks.length - 1].t : 0;
+      const altWas = this.altFlip, flip09Was = this.digit09Flip, seqWas = this.seqPos;
       if (cfg.tradeType === 'evenodd' && cfg.side === 'ai') {
         const seq = this.tickSeq || 0;
         if (seq <= (this.evenOddAISeq || 0)) return;
@@ -410,21 +479,23 @@
       } else if (sigMode(cfg)) {
         sig = S.signal(this.candles.concat(this.cur ? [this.cur] : []), cfg.signal); this.n({ type: 'signal', sig });
         if (sig.dir) plan = { type: sig.dir, label: sig.dir === 'CALL' ? 'RISE' : 'FALL', up: sig.dir === 'CALL' };
+      } else if (cfg.tradeType === 'higherlower' && cfg.side && cfg.side !== 'a') {
+        const hl = this.higherLowerDirectPlan(); if (!hl) return; plan = hl.plan; sig = hl.sig;
       } else if (followLastMode(cfg)) {
         const fl = this.followLastPlan(); if (!fl) return; // waiting for the next tick / for the N ticks to pass; never replays an old digit
         plan = fl.plan; sig = fl.sig;
       } else plan = this.plan();
       // At expiry, if the strategy cannot form a fresh direction without a new tick,
       // continue with its last accepted direction instead of leaving a gap.
-      if (!plan && expiryReentry && !(cfg.tradeType === 'evenodd' && cfg.side === 'ai') && !followLastMode(cfg) && this.lastTradePlan) { plan = Object.assign({}, this.lastTradePlan); sig = this.lastTradeSignal || sig; }
+      if (!plan && expiryReentry && !(cfg.tradeType === 'evenodd' && cfg.side === 'ai') && !followLastMode(cfg) && !(cfg.tradeType === 'overunder' && cfg.side === 'custom') && this.lastTradePlan) { plan = Object.assign({}, this.lastTradePlan); sig = this.lastTradeSignal || sig; }
       if (!plan) return;
       if (cfg.tradeType === 'evenodd' && !this.evenOddAllows()) {
-        this.altFlip = altWas;
+        this.altFlip = altWas; this.seqPos = seqWas;
         if (Date.now() - (this.eoWaitAt || 0) > 15000) { this.eoWaitAt = Date.now(); this.log(plan.label + ': waiting for a new ' + cfg.eoTrigger + ' last digit.', 'info'); }
         return;
       }
       if (cfg.tradeType === 'overunder' && !this.overUnderAllows()) {
-        this.altFlip = altWas; this.digit09Flip = flip09Was; // a skipped digit must not move the Alternate order
+        this.altFlip = altWas; this.seqPos = seqWas; this.digit09Flip = flip09Was; // a skipped digit must not move the Alternate order
         if (Date.now() - (this.ouWaitAt || 0) > 15000) { this.ouWaitAt = Date.now(); this.log(plan.label + ': waiting for last digit ' + cfg.triggerDigits.join(', ') + '.', 'info'); }
         return;
       }
@@ -500,6 +571,21 @@
         return null;
       }
       return { type: kind, label, up, barrier: (up ? '+' : '-') + String(distance), aiConfidence: confidence, aiReason: reason };
+    }
+    // Higher/Lower with a chosen direction: Higher, Lower, Alternate, Random, Follow tick direction or Follow signals.
+    higherLowerDirectPlan() {
+      const c = this.cfg, side = c.side, dist = Math.abs(+c.priceBarrier); if (!(dist > 0)) return null;
+      const mk = (up, why) => ({ plan: { type: up ? 'CALL' : 'PUT', label: (up ? 'HIGHER' : 'LOWER') + (why ? ' (' + why + ')' : ''), up, barrier: (up ? '+' : '-') + dist }, sig: { parts: { direction: up ? '▲ higher' : '▼ lower' } } });
+      if (side === 'hi') return mk(true); if (side === 'lo') return mk(false);
+      if (side === 'alt') { const up = !this.altFlip; this.altFlip = !this.altFlip; return mk(up); }
+      if (side === 'rand') return mk(Math.random() < 0.5);
+      if (side === 'tick') { const T = this.ticks, n = T.length; if (n < 2 || this.usedSeq === this.tickSeq) return null; const d = T[n - 1].q - T[n - 2].q; if (d === 0) return null; this.usedSeq = this.tickSeq; return mk(c.tickCounter ? d < 0 : d > 0, 'tick'); }
+      if (side === 'signal') { // EMA / RSI / candle signals on 15 s candles built from the ticks
+        if (!c.signal || !c.signal.methods || !c.signal.methods.length || this.ticks.length < 30) return null;
+        const g = 15, cd = []; let k = null; for (const x of this.ticks) { const t = Math.floor((x.t || 0) / g) * g; if (k && k.t === t) { if (x.q > k.high) k.high = x.q; if (x.q < k.low) k.low = x.q; k.close = x.q; } else { k = { t, open: x.q, high: x.q, low: x.q, close: x.q }; cd.push(k); } }
+        const s = S.signal(cd, c.signal); this.n({ type: 'signal', sig: s }); return s.dir ? mk(s.dir === 'CALL', 'signal') : null;
+      }
+      return null;
     }
     // Higher/Lower AI: use the measured 100-tick trend to choose the signed barrier,
     // just as Touch/No Touch does. The side selector does not lock the direction.
@@ -577,6 +663,13 @@
       if (tt === 'turbo') return { type: c.side === 'b' ? 'TURBOSSHORT' : 'TURBOSLONG', label: c.side === 'b' ? 'TURBO DOWN' : 'TURBO UP', up: c.side !== 'b', barrier: (c.side === 'b' ? '+' : '-') + Math.abs(+c.priceBarrier || 1) };
       if (tt === 'vanilla') return { type: c.side === 'b' ? 'VANILLALONGPUT' : 'VANILLALONGCALL', label: c.side === 'b' ? 'VANILLA PUT' : 'VANILLA CALL', up: c.side !== 'b', barrier: ((+c.strikeBarrier || 0) >= 0 ? '+' : '') + (+c.strikeBarrier || 0).toFixed(2) };
       const sides = { risefall: [['CALL', 'RISE'], ['PUT', 'FALL']], evenodd: [['DIGITEVEN', 'EVEN'], ['DIGITODD', 'ODD']], overunder: [['DIGITOVER', 'OVER'], ['DIGITUNDER', 'UNDER']], matchdiff: [['DIGITMATCH', 'MATCH'], ['DIGITDIFF', 'DIFFER']] }[tt];
+      // Your digits choose the trade: the last digit is the barrier, OVER if it is in your Over list, UNDER if in your Under list.
+      if (tt === 'overunder' && c.side === 'custom') {
+        const d = this.lastDigit(), last = this.ticks[this.ticks.length - 1]; if (d == null || last.t === this.pickedAt) return null;
+        const under = [].concat(c.customUnder).map(Number).includes(d);
+        if (under ? d < 1 : (d > 8 || ![].concat(c.customOver).map(Number).includes(d))) return null;
+        return { type: under ? 'DIGITUNDER' : 'DIGITOVER', label: (under ? 'UNDER ' : 'OVER ') + d, up: !under, barrier: String(d) };
+      }
       let side = c.side || 'a';
       const digitMode = c.digitMode || 'fixed';
       // Over/Under alternation is explicitly paired by digit:
@@ -594,6 +687,7 @@
       if (altOverUnderDigit !== null) d = altOverUnderDigit;
       if (hasDigit && digitMode === 'random') d = Math.floor(Math.random() * 10);
       if (hasDigit && digitMode === 'alt09' && tt === 'matchdiff') { d = this.digit09Flip ? 9 : 0; this.digit09Flip = !this.digit09Flip; }
+      if (hasDigit && digitMode === 'sequence' && tt === 'matchdiff') { const sq = (Array.isArray(c.digitSeq) ? c.digitSeq : []).map(Number).filter(v => v >= 0 && v <= 9); if (sq.length) { d = sq[(this.seqPos || 0) % sq.length]; this.seqPos = (this.seqPos || 0) + 1; } }
       if (type === 'DIGITOVER') d = Math.min(d, 8);
       if (type === 'DIGITUNDER') d = Math.max(d, 1);
       return { type, label: name + (hasDigit ? ' ' + d : ''), up: side !== 'b', barrier: hasDigit ? String(d) : undefined };
@@ -602,11 +696,13 @@
       if (this.paused) return;
       const sourcePlan = plan && Object.assign({}, plan);
       const cfg = this.cfg, tt = cfg.tradeType || 'risefall', digit = ['evenodd', 'overunder', 'matchdiff'].includes(tt), multiplier = tt === 'multiplier'; this.busy = true;
-      if (this.timedOn() && !tickDriven(cfg)) { await this.waitEntry(); if (!this.running || this.paused || this.open) { this.busy = false; return; } }
+      if (this.timedOn() && !tickDriven(cfg) && !cfg.candleImmediate) { await this.waitEntry(); if (!this.running || this.paused || this.open) { this.busy = false; return; } }
       let mode = this.mode; const paper = this.isPaper();
       if (mode === 'live' && !paper && !this.live) { this.busy = false; this.log('Live account is not connected. No trade was placed.', 'warn'); return; }
       const tc = this.clientFor(mode, paper), t0 = Date.now();
       if (tc.orderCooldownUntil > Date.now()) { this.busy = false; if (!this.rateLimitNoticeAt || Date.now() - this.rateLimitNoticeAt > 10000) { this.rateLimitNoticeAt = Date.now(); this.log('Deriv request limit hit: waiting ' + Math.ceil((tc.orderCooldownUntil - Date.now()) / 1000) + 's, then trading continues automatically (the app now paces itself to the limit). Scanner stays active; no stale signal is replayed.', 'warn'); } return; }
+      // Digit and tick trades are only valid right after their digit/tick: if Deriv's request limit would delay the order, drop it instead of trading late.
+      const staleMs = digit || (!multiplier && cfg.durationUnit === 't') ? Math.max(500, +cfg.maxOrderAgeMs || 1500) : 0; tc.orderDeadline = staleMs ? t0 + staleMs : 0;
       try {
         // Direct / counter pattern for every Rise/Fall direction: N direct trades, then M counter (opposite) trades, then repeat. M = 0 means always direct.
         if (tt === 'risefall') { const dN = Math.max(0, Math.round(+cfg.patternDirect || 0)), cN = Math.max(0, Math.round(+cfg.patternCounter || 0));
@@ -630,23 +726,31 @@
         if (tt === 'vanilla' && base.barrier == null) base.barrier = '+0.00';
         let b;
         // Fast path: one round trip (buy with parameters + live contract stream). A proposal first is only used when the minimum-payout filter needs the price.
-        if (!(tt === 'risefall' && cfg.minPayout > 0 && !followTick(cfg)) && !this.noDirect) { // Follow tick direction never waits for a price quote
+        // The minimum-payout check normally needs a price quote first (one extra round trip, ~0.4 s, before EVERY order). The payout of the previous buy on the same market/direction/expiry is reused instead (valid for 2 minutes).
+        const needQuote = tt === 'risefall' && cfg.minPayout > 0 && !followTick(cfg), pKey = this.activeSym() + '|' + plan.type + '|' + cfg.duration + cfg.durationUnit, pc = this.payCache, cacheOk = needQuote && pc && pc.key === pKey && Date.now() - pc.at < 120000;
+        if (cacheOk && pc.pct < cfg.minPayout) { this.log('Skipped: payout ' + pc.pct.toFixed(0) + '% is below your minimum ' + cfg.minPayout + '%.', 'warn'); this.payCache = null; this.sinceClose = 0; return; }
+        if ((!needQuote || cacheOk) && !this.noDirect) { // Follow tick direction never waits for a price quote
           try { b = await tc.send({ buy: 1, price: stake, parameters: base }); }
           catch (e) { if (isRateLimit(e) || !e.code || e.code === 'InsufficientBalance') throw e; this.log('Direct buy refused (' + e.message + ') - using proposal.', 'warn'); }
           if (!b) { b = await this.viaProposal(tc, base, stake, tt, cfg); if (b === null) return; this.noDirect = true; }
         } else { b = await this.viaProposal(tc, base, stake, tt, cfg); if (b === null) return; }
+        if (tt === 'risefall' && b.buy && +b.buy.buy_price > 0 && +b.buy.payout > 0) this.payCache = { key: pKey, pct: (b.buy.payout / b.buy.buy_price - 1) * 100, at: Date.now() };
         const buyAcceptedAt = Date.now();
         const opened = { id: b.buy.contract_id, symbol: this.activeSym(), dir: plan.type, label: plan.label, growth: plan.growth || this.accuGrowth || null, up: plan.up, stake, buyPrice: +b.buy.buy_price, payout: +b.buy.payout, start: buyAcceptedAt, buyAcceptedAt, buyLatencyMs: buyAcceptedAt - t0, entry: null, ticks: 0, selling: false, mode, kind: this.lastKind || 'base', last: buyAcceptedAt, lastPollAt: 0, subId: null, paper };
         if (this.fastOn()) { opened.startEpoch = +b.buy.start_time; opened.barrier = plan.barrier; opened.fast = opened.startEpoch > 0; }
+        else if (tt === 'risefall' && this.rfUnitOk(cfg) && ['CALL', 'PUT'].includes(plan.type)) { // Rise/Fall on ticks: settle from the ticks once the bot has learned Deriv's exact rule
+          opened.buyStart = +b.buy.start_time; const cal = this.rfCal;
+          if (cal && cal.seen >= 2 && cal.n === +cfg.duration && cal.unit === cfg.durationUnit && opened.buyStart > 0) { opened.startEpoch = opened.buyStart; opened.rf = cal.gap; opened.fast = true; }
+        }
         if (this.timedOn()) this.logTiming(+b.buy.start_time);
-        this.open = opened; this.lastTradePlan = sourcePlan; this.lastTradeSignal = sig || { parts: {} }; if (copiedPeerDirection && this.crossDirRemaining > 0) { this.crossDirRemaining--; this.log('Cross-window direction trade placed (' + (this.crossDirRemaining) + ' copied trade' + (this.crossDirRemaining === 1 ? '' : 's') + ' remaining).', 'info'); } if (tt === 'risefall') this.patPos = (this.patPos || 0) + 1; // next slot of the direct/counter pattern
+        this.stats.highStake = Math.max(this.stats.highStake || 0, +opened.stake || 0); this.open = opened; if (cfg.side === 'custom' && this.ticks.length) this.pickedAt = this.entryTick || this.ticks[this.ticks.length - 1].t; this.lastTradePlan = sourcePlan; this.lastTradeSignal = sig || { parts: {} }; if (copiedPeerDirection && this.crossDirRemaining > 0) { this.crossDirRemaining--; this.log('Cross-window direction trade placed (' + (this.crossDirRemaining) + ' copied trade' + (this.crossDirRemaining === 1 ? '' : 's') + ' remaining).', 'info'); } if (tt === 'risefall') this.patPos = (this.patPos || 0) + 1; // next slot of the direct/counter pattern
         // Do not wait for this request before returning control to the trading loop/UI. The push stream is the result path.
         if (opened.fast) this.watchResult(opened); else this.subscribeContract(opened);
         this.busy = false;
         this.log((mode === 'live' ? (paper ? 'PAPER LIVE ' : 'LIVE ') : '') + plan.label + ' ' + stake.toFixed(2) + (this.lastKind === 'recovery' ? ' [RECOVERY]' : this.lastKind === 'boost' ? ' [WIN-RIDE]' : '') + ' ' + tc.account.currency + ' on ' + this.activeSym() + ' [order ' + (Date.now() - t0) + ' ms' + (b && b._timing ? ': ' + b._timing.queueMs + ' ms queue + ' + b._timing.networkMs + ' ms network' : '') + ']' + (tt === 'risefall' && Object.keys(sig.parts || {}).length ? ' (' + Object.entries(sig.parts).map(([k, v]) => k + ':' + (v || '-')).join(' ') + ')' : digit ? ' (' + base.duration + ' tick' + (base.duration > 1 ? 's' : '') + ')' : (multiplier ? ' (' + base.multiplier + 'x)' : '')), 'trade');
         this.emitStats(); this.fastSettle();
-      } catch (e) { this.log('Trade not placed: ' + e.message, isRateLimit(e) || e.code === 'RateLimitCooldown' ? 'warn' : 'err'); if (!isRateLimit(e) && e.code !== 'RateLimitCooldown') this.sinceClose = 0; }
-      finally { this.busy = false; }
+      } catch (e) { const soft = isRateLimit(e) || e.code === 'RateLimitCooldown' || e.code === 'StaleOrder'; this.log(e.code === 'StaleOrder' ? 'Skipped a late order (Deriv request limit): not placed on an old digit. Waiting for the next fresh digit.' : 'Trade not placed: ' + e.message, soft ? 'warn' : 'err'); if (!soft) this.sinceClose = 0; }
+      finally { tc.orderDeadline = 0; this.busy = false; }
     }
     logTiming(startEpoch) {
       const i = this.entryInfo; if (!i || !(startEpoch > 0)) return; this.entryInfo = null; const late = startEpoch >= i.sec + i.gap;
@@ -693,7 +797,7 @@
         const total = lg.reduce((a, x) => a + x.buyPrice, 0), opened = { pair: true, id: lg[0].id, legs: lg, dir: 'DUAL', label: lg.map(x => x.label).join(' + '), up: true, stake: Math.round(total * 100) / 100, legStake: per ? per.a.stake : stake, perLeg: !!per, buyPrice: total, payout: lg.reduce((a, x) => a + x.payout, 0), start: t1, buyAcceptedAt: t1, buyLatencyMs: t1 - t0, entry: null, ticks: 0, selling: false, mode, kind: this.lastKind || 'base', last: t1, lastPollAt: 0, subId: null, paper };
         const starts = bought.map(x => +x.b.start_time); if (this.fastOn() && starts.every(v => v > 0 && v === starts[0])) { opened.fast = true; opened.startEpoch = starts[0]; }
         if (this.timedOn()) this.logTiming(starts[0]);
-        this.open = opened; if (opened.fast) this.watchResult(opened); else this.subscribeContract(opened); this.busy = false;
+        this.stats.highStake = Math.max(this.stats.highStake || 0, +opened.stake || 0); this.open = opened; if (opened.fast) this.watchResult(opened); else this.subscribeContract(opened); this.busy = false;
         this.log((mode === 'live' ? (paper ? 'PAPER LIVE ' : 'LIVE ') : '') + 'PAIR ' + (per ? lg.map(x => x.label + ' ' + x.stake.toFixed(2) + (x.kind === 'recovery' ? ' [RECOVERY]' : x.kind === 'boost' ? ' [WIN-RIDE]' : '')).join(' / ') : opened.label + ' ' + stake.toFixed(2) + ' each' + (this.lastKind === 'recovery' ? ' [RECOVERY]' : this.lastKind === 'boost' ? ' [WIN-RIDE]' : '')) + ' (' + opened.stake.toFixed(2) + ' ' + tc.account.currency + ' total) on ' + this.activeSym() + ' [order ' + (t1 - t0) + ' ms] (' + cfg.duration + cfg.durationUnit + ')', 'trade');
         this.emitStats(); this.fastSettle();
       } catch (e) { this.log('Trade not placed: ' + e.message, isRateLimit(e) || e.code === 'RateLimitCooldown' ? 'warn' : 'err'); if (!isRateLimit(e) && e.code !== 'RateLimitCooldown') this.sinceClose = 0; }
@@ -720,7 +824,7 @@
       if (c.contract_id !== this.open.id) return;
       const o = this.open; o.last = Date.now(); if (subscriptionId) o.subId = subscriptionId;
       if (c.entry_spot != null) o.entry = +c.entry_spot; if (c.current_spot != null) o.spot = +c.current_spot; if (c.profit != null) o.profit = +c.profit;
-      if (c.is_sold || c.is_expired || c.status === 'won' || c.status === 'lost' || c.status === 'sold') return this.settle(c, subscriptionId);
+      if (c.is_sold || c.is_expired || c.status === 'won' || c.status === 'lost' || c.status === 'sold') { this.calibrateRF(o, c); return this.settle(c, subscriptionId); }
       if (this.open.dir === 'ACCU' && !this.open.selling) {
         const tc = +c.tick_count || +c.tick_passed; if (tc > 0) this.open.ticks = Math.max(this.open.ticks || 0, tc);
         else this.open.ticks = Math.max(this.open.tickN || 0, (this.open.ticks || 0) + 1);
@@ -763,7 +867,7 @@
         this.n({ type: 'signal', sig });
         if (sig.dir) plan = { type: sig.dir, label: sig.dir === 'CALL' ? 'RISE' : 'FALL', up: sig.dir === 'CALL' };
       }
-      if (!plan && this.lastTradePlan) { plan = Object.assign({}, this.lastTradePlan); sig = this.lastTradeSignal || { parts: {} }; }
+      if (!plan && this.lastTradePlan && !(this.cfg.tradeType === 'overunder' && this.cfg.side === 'custom')) { plan = Object.assign({}, this.lastTradePlan); sig = this.lastTradeSignal || { parts: {} }; }
       if (!plan && previousTrade && ['CALL', 'PUT'].includes(previousTrade.dir)) {
         plan = { type: previousTrade.dir, label: previousTrade.dir === 'CALL' ? 'RISE' : 'FALL', up: previousTrade.dir === 'CALL' }; sig = { parts: { expiryContinuation: 'last direction' } };
       }
@@ -776,6 +880,12 @@
       if (c && this.open && (this.open.pair ? 0 : +c.profit) > 0) { const last = this.ticks[this.ticks.length - 1]; this.wonTick = +(c.exit_tick_time || c.exit_spot_time) || (last ? last.t : 0); }
       const st = this.stats, cfg = this.cfg, o = this.open; if (!o) return;
       const profit = Number.isFinite(+c.profit) ? +c.profit : 0, won = profit > 0;
+      // Entry/exit data for the click-through chart, and "stop counting on the last lost digit" (tick-clock based, like the winning-digit rule).
+      { const lastT = this.ticks[this.ticks.length - 1], exitEpoch = +(c.exit_tick_time || c.exit_spot_time) || (lastT ? lastT.t : 0), sec = Math.max(1, Math.min(10, Math.round(+cfg.lossPauseSec) || 1));
+        const from = (+o.startEpoch > 0 ? +o.startEpoch : exitEpoch - 15) - 3; o.path = this.ticks.filter(x => x.t >= from && x.t <= exitEpoch + 1).slice(-150).map(x => ({ t: x.t, q: x.q }));
+        const ex = c.exit_spot != null ? +c.exit_spot : c.sell_spot != null ? +c.sell_spot : null, en = o.entry != null ? +o.entry : (+o.startEpoch > 0 ? (o.path.find(x => x.t > o.startEpoch) || {}).q : (o.path[0] || {}).q);
+        o.exitEpoch = exitEpoch; o.entryQ = en != null ? en : null; o.exitQ = ex != null ? ex : (o.path.length ? o.path[o.path.length - 1].q : null);
+        if (!won && cfg.lossPauseOn && ['evenodd', 'overunder', 'matchdiff'].includes(cfg.tradeType)) { const timed = cfg.lossPauseTimed !== false; this.lossTick = exitEpoch + (timed ? sec : 0); this.log(timed ? 'Stop counting on the last lost digit: ignoring ticks for ' + sec + 's after the loss.' : 'Stop counting on the last lost digit: skipping the lost digit, starting on the next new digit.', 'info'); } }
       if (!o.fast || subscriptionId) (o.pair ? o.legs : [o]).forEach(x => { const k = this.checks && this.checks.get(x.id); if (k && k.profit == null) this.checks.delete(x.id); });
       const sid = subscriptionId || o.subId; if (sid) this.clientFor(o.mode, o.paper).send({ forget: sid }).catch(() => {});
       const receivedAt = Date.now(), serverEnd = +(c.sell_time || c.date_expiry || 0), resultLagMs = serverEnd > 0 ? Math.max(0, receivedAt - serverEnd * 1000) : null;
@@ -836,7 +946,7 @@
         if (cfg.liveMax > 0 && st.liveStreak >= cfg.liveMax) { this.mode = 'demo'; this.manualLive = false; st.liveRun = 0; this.n({ type: 'mode', mode: 'demo' }); return this.stop('max live losses in a row (' + cfg.liveMax + '), live P/L ' + st.pnlLive.toFixed(2)); }
         if (cfg.liveBack > 0 && st.liveRun >= cfg.liveBack) { this.mode = 'demo'; this.manualLive = false; st.liveRun = 0; st.demoRun = 0; this.log('SWITCHING TO DEMO after ' + cfg.liveBack + ' ' + (o.paper ? 'Paper Live' : 'Live') + ' losses in a row.', 'warn'); this.n({ type: 'mode', mode: 'demo', after: cfg.liveBack, cycle: true }); }
       }
-      this.stepAfterResult(won);
+      this.stepAfterResult(won); this.recoverySwitch();
       const L = cfg.limits, lp = m === 'live' ? st.pnlLive : st.pnlDemo;
       if (L.takeProfit > 0 && lp >= L.takeProfit) return this.stop('take-profit reached (' + (m === 'live' ? 'live ' : '') + lp.toFixed(2) + ')');
       if (L.stopLoss > 0 && lp <= -L.stopLoss) return this.stop('stop-loss reached (' + (m === 'live' ? 'live ' : '') + lp.toFixed(2) + ')');

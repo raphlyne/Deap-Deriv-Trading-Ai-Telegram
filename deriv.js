@@ -15,6 +15,8 @@
     }
     pruneReqLog() { const now = Date.now(); while (this.reqLog.length && now - this.reqLog[0] > this.budgetWindowMs) this.reqLog.shift(); return this.reqLog.length; }
     // Wait until `need` more requests fit inside the learned allowance. No-op until the broker has told us its limit once.
+    // A late order is worse than no order: if it cannot leave before the bot's deadline it is dropped (never placed on an old digit).
+    staleError() { return Object.assign(new Error('Order dropped: it would have been placed late (waiting for the Deriv request limit), so it was not placed on an old digit. The next fresh digit will trade.'), { code: 'StaleOrder' }); }
     async waitForBudget(need) {
       if (!this.learnedBudget) return;
       if (Date.now() - this.lastLimitAt > this.budgetRecoverMs) { this.learnedBudget = Math.min(360, this.learnedBudget + Math.max(2, Math.round(this.learnedBudget * 0.08))); this.lastLimitAt = Date.now(); }
@@ -23,7 +25,9 @@
         if (!used || used + need <= this.learnedBudget) return;
         const idx = Math.min(used - 1, Math.max(0, used + need - this.learnedBudget - 1));
         this.budgetWaits++;
-        await new Promise(r => setTimeout(r, Math.min(5000, Math.max(100, this.reqLog[idx] + this.budgetWindowMs - Date.now() + 30))));
+        const nap = Math.min(5000, Math.max(100, this.reqLog[idx] + this.budgetWindowMs - Date.now() + 30));
+        if (this.orderDeadline && Date.now() + nap > this.orderDeadline) throw this.staleError();
+        await new Promise(r => setTimeout(r, nap));
       }
     }
     // Called when the broker rejects a request for rate limiting: remember the allowance and use a SHORT pause (the governor does the rest).
@@ -137,6 +141,7 @@
           const wait = Math.max(0, this.orderSpacingMs - (Date.now() - this.lastOrderAt));
           if (wait) await new Promise(r => setTimeout(r, wait));
           await this.waitForBudget(obj.buy ? 3 : 1); // an order also needs its result stream + cleanup
+          if (this.orderDeadline && Date.now() > this.orderDeadline) throw this.staleError();
           if (Date.now() < this.orderCooldownUntil) {
             const left = Math.ceil((this.orderCooldownUntil - Date.now()) / 1000);
             throw Object.assign(new Error('Deriv order rate-limit cooldown: retrying after ' + left + 's; no duplicate order was sent.'), { code: 'RateLimitCooldown' });
@@ -160,7 +165,7 @@
       const run = async () => {
         const wait = Math.max(0, this.orderSpacingMs - (Date.now() - this.lastOrderAt));
         if (wait) await new Promise(r => setTimeout(r, wait));
-        await this.waitForBudget(objs.length * 3);
+        try { await this.waitForBudget(objs.length * 3); } catch (e) { return objs.map(() => ({ status: 'rejected', reason: e })); }
         if (Date.now() < this.orderCooldownUntil) {
           const left = Math.ceil((this.orderCooldownUntil - Date.now()) / 1000);
           const reason = Object.assign(new Error('Deriv order rate-limit cooldown: retrying after ' + left + 's; no duplicate order was sent.'), { code: 'RateLimitCooldown' });
